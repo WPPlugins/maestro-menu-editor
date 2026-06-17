@@ -1,10 +1,10 @@
 === Maestro: The Inline Admin Menu Editor ===
 Contributors: dpknauss
-Donate link: https://www.paypal.com/paypalme/DanKnauss
+Donate link: https://github.com/sponsors/dknauss
 Tags: admin menu, admin menu editor, menu editor, hide menu items, menu icons
 Requires at least: 6.4
 Tested up to: 7.0
-Stable tag: 1.1.0
+Stable tag: 1.1.1
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -173,7 +173,19 @@ Bundled [Bootstrap Icons](https://icons.getbootstrap.com/) are © The Bootstrap
 Authors, licensed under the MIT License. They are recoloured to the WordPress
 menu grey and embedded as data-URIs; see `bin/generate-bootstrap-icons.mjs`.
 
+== Support This Plugin ==
+
+If Maestro saves you time, you can support its ongoing maintenance through
+[GitHub Sponsors](https://github.com/sponsors/dknauss).
+
 == Changelog ==
+
+= 1.1.1 =
+* Editor: the selected item's name is now screen-reader-only — the visible
+  breadcrumb duplicated the rename field and ate horizontal space, and the
+  controls are self-explanatory. Screen-reader users still get the item /
+  submenu context.
+* Editor: shorter reset button labels — "Reset Item" and "Reset All".
 
 = 1.1.0 =
 * Keyboard reordering: select a menu item then press `Alt+ArrowUp` /
@@ -207,6 +219,10 @@ menu grey and embedded as data-URIs; see `bin/generate-bootstrap-icons.mjs`.
   and folded-mode neutralization.
 
 == Upgrade Notice ==
+
+= 1.1.1 =
+Minor editor UI tidy: the item-name label is now screen-reader-only and the
+reset buttons are "Reset Item" / "Reset All". No configuration changes.
 
 = 1.1.0 =
 Keyboard-accessible reordering, a live "modified" indicator, solid bundled
