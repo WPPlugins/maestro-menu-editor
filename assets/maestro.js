@@ -38,6 +38,7 @@
 	var saveInFlight = false;  // a full-replace POST is currently running
 	var savePending = false;   // another change arrived mid-flight; save again on land
 	var inFlight = null;       // promise that settles when the whole save chain is done
+	var savedClearTimer = null; // reverts the transient "Saved" tile back to idle
 
 	/* ---------- helpers ---------------------------------------------------- */
 
@@ -99,17 +100,23 @@
 		if ( result.modified ) {
 			li.classList.add( 'maestro-modified' );
 
-			// Only inject the badge/sr-text once per row.
-			if ( ! li.querySelector( '.maestro-modified-badge' ) ) {
+			// Append badge/sr-text to the row label — same target updateMenuLabel()
+			// uses — so on top-level items with a submenu the badge sits beside the
+			// label name rather than after the <ul.wp-submenu>.
+			var labelTarget = m.isSub
+				? li.querySelector( 'a' )
+				: li.querySelector( '.wp-menu-name' );
+
+			if ( labelTarget && ! labelTarget.querySelector( '.maestro-modified-badge' ) ) {
 				var badge = el( 'span', 'maestro-modified-badge' );
 				badge.setAttribute( 'aria-hidden', 'true' );
 				badge.textContent = '•'; // bullet •
-				li.appendChild( badge );
+				labelTarget.appendChild( badge );
 			}
-			if ( ! li.querySelector( '.maestro-modified-sr' ) ) {
+			if ( labelTarget && ! labelTarget.querySelector( '.maestro-modified-sr' ) ) {
 				var srText = el( 'span', 'screen-reader-text maestro-modified-sr' );
 				srText.textContent = I.modified;
-				li.appendChild( srText );
+				labelTarget.appendChild( srText );
 			}
 		} else {
 			li.classList.remove( 'maestro-modified' );
@@ -118,6 +125,9 @@
 			var oldSr = li.querySelector( '.maestro-modified-sr' );
 			if ( oldSr ) { oldSr.remove(); }
 		}
+
+		// Keep the panel Reset button in sync when the change is to the selected item.
+		updateResetButton( slug, result.modified );
 	}
 
 	/* ---------- folded-mode override -------------------------------------- */
@@ -253,82 +263,105 @@
 
 			e.preventDefault();
 
-			var m = model[ selectedSlug ];
 			var dir = e.key === 'ArrowUp' ? 'up' : 'down';
-			var currentSlugs, parentUl;
+			moveSelected( dir, { restoreFocusToAnchor: true } );
+		} );
+	}
 
-			if ( m.isSub ) {
-				// Submenu scope: siblings under the same parent.
-				var parentLi = liForSlug( m.parent );
-				parentUl = parentLi ? parentLi.querySelector( '.wp-submenu' ) : null;
-				if ( ! parentUl ) { return; }
-				currentSlugs = Array.prototype.map.call(
-					parentUl.querySelectorAll( 'li.maestro-subitem[data-maestro-slug]' ),
-					function ( n ) { return n.dataset.maestroSlug; }
-				);
-			} else {
-				// Top-level scope.
-				parentUl = menu;
-				currentSlugs = Array.prototype.map.call(
-					menu.querySelectorAll( 'li.menu-top.maestro-item[data-maestro-slug]' ),
-					function ( n ) { return n.dataset.maestroSlug; }
-				);
-			}
+	/**
+	 * Move the currently selected item one position up or down.
+	 *
+	 * Shared by both the ▲/▼ panel buttons and the keyboard accelerator. Reuses
+	 * the existing reorderMove/insertBefore path (BUG-06 separator-preserving
+	 * single-node move).
+	 *
+	 * opts.restoreFocusToAnchor — when true (keyboard path), restores focus to
+	 * the moved row's anchor so the next keypress chains. When false/omitted
+	 * (button path), focus stays on the button naturally (it is not detached by
+	 * insertBefore) so repeated clicks chain.
+	 *
+	 * @param {'up'|'down'} dir
+	 * @param {{ restoreFocusToAnchor?: boolean }} [opts]
+	 */
+	function moveSelected( dir, opts ) {
+		opts = opts || {};
+		if ( ! selectedSlug || ! model[ selectedSlug ] ) { return; }
 
-			var newOrder = window.maestroLogic.reorderMove( currentSlugs, selectedSlug, dir );
+		var m = model[ selectedSlug ];
+		var menu = document.getElementById( 'adminmenu' );
+		var currentSlugs, parentUl;
 
-			// Detect boundary clamp: order unchanged means the item is already at the edge.
-			if ( newOrder.join( '\n' ) === currentSlugs.join( '\n' ) ) {
-				var boundaryMsg = dir === 'up'
-					? I.moveAtTop.replace( '%s', m.title )
-					: I.moveAtBottom.replace( '%s', m.title );
-				speak( boundaryMsg, 'assertive' );
-				return;
-			}
+		if ( m.isSub ) {
+			// Submenu scope: siblings under the same parent.
+			var parentLi = liForSlug( m.parent );
+			parentUl = parentLi ? parentLi.querySelector( '.wp-submenu' ) : null;
+			if ( ! parentUl ) { return; }
+			currentSlugs = Array.prototype.map.call(
+				parentUl.querySelectorAll( 'li.maestro-subitem[data-maestro-slug]' ),
+				function ( n ) { return n.dataset.maestroSlug; }
+			);
+		} else {
+			// Top-level scope.
+			parentUl = menu;
+			currentSlugs = Array.prototype.map.call(
+				menu.querySelectorAll( 'li.menu-top.maestro-item[data-maestro-slug]' ),
+				function ( n ) { return n.dataset.maestroSlug; }
+			);
+		}
 
-			// Physically reorder the DOM nodes to match newOrder.
-			var slugToNode = Object.create( null );
-			if ( m.isSub ) {
-				parentUl.querySelectorAll( 'li.maestro-subitem[data-maestro-slug]' ).forEach( function ( n ) {
-					slugToNode[ n.dataset.maestroSlug ] = n;
-				} );
-			} else {
-				menu.querySelectorAll( 'li.menu-top.maestro-item[data-maestro-slug]' ).forEach( function ( n ) {
-					slugToNode[ n.dataset.maestroSlug ] = n;
-				} );
-			}
+		var newOrder = window.maestroLogic.reorderMove( currentSlugs, selectedSlug, dir );
 
-			newOrder.forEach( function ( slug ) {
-				var node = slugToNode[ slug ];
-				if ( node ) { parentUl.appendChild( node ); }
-			} );
+		// Detect boundary clamp: order unchanged means the item is already at the edge.
+		if ( newOrder.join( '\n' ) === currentSlugs.join( '\n' ) ) {
+			var boundaryMsg = dir === 'up'
+				? I.moveAtTop.replace( '%s', m.title )
+				: I.moveAtBottom.replace( '%s', m.title );
+			speak( boundaryMsg, 'assertive' );
+			return;
+		}
 
-			// CRITICAL: Re-appending nodes detaches them, dropping focus to <body>.
-			// Restore focus to the moved item's anchor so the next Alt+Arrow chains.
+		// Physically move ONLY the selected node by one position. All other nodes —
+		// including li.wp-menu-separator and any non-maestro-item children — stay put.
+		var selectedNode = liForSlug( selectedSlug );
+		var maestroChildren = Array.prototype.slice.call(
+			parentUl.querySelectorAll(
+				m.isSub
+					? 'li.maestro-subitem[data-maestro-slug]'
+					: 'li.menu-top.maestro-item[data-maestro-slug]'
+			)
+		);
+		var currentIdx = maestroChildren.indexOf( selectedNode );
+		if ( dir === 'up' && currentIdx > 0 ) {
+			parentUl.insertBefore( selectedNode, maestroChildren[ currentIdx - 1 ] );
+		} else if ( dir === 'down' && currentIdx < maestroChildren.length - 1 ) {
+			var afterNode = maestroChildren[ currentIdx + 1 ];
+			parentUl.insertBefore( selectedNode, afterNode.nextSibling ); // nextSibling null => appendChild semantics
+		}
+
+		// Keyboard path: re-appending nodes detaches them, dropping focus to <body>.
+		// Restore focus to the moved item's anchor so the next Alt+Arrow chains.
+		// Button path: the button lives in the fixed toolbar panel (not in #adminmenu),
+		// so insertBefore does not detach it — focus stays on the button naturally.
+		if ( opts.restoreFocusToAnchor ) {
 			var movedLi = liForSlug( selectedSlug );
 			if ( movedLi ) {
 				var focusTarget = movedLi.querySelector( 'a' ) || movedLi;
 				focusTarget.focus( { preventScroll: true } );
 			}
+		}
 
-			// Announce the new position politely.
-			var newIndex = newOrder.indexOf( selectedSlug ) + 1;
-			var total = newOrder.length;
-			var movedMsg = I.moved
-				.replace( '%1$s', m.title )
-				.replace( '%2$s', dir === 'down' ? I.dirDown : I.dirUp )
-				.replace( '%3$d', String( newIndex ) )
-				.replace( '%4$d', String( total ) );
-			speak( movedMsg );
+		// Announce the new position politely.
+		var newIndex = newOrder.indexOf( selectedSlug ) + 1;
+		var total = newOrder.length;
+		var movedMsg = I.moved
+			.replace( '%1$s', m.title )
+			.replace( '%2$s', dir === 'down' ? I.dirDown : I.dirUp )
+			.replace( '%3$d', String( newIndex ) )
+			.replace( '%4$d', String( total ) );
+		speak( movedMsg );
 
-			// Set aria-keyshortcuts on the selected row to aid AT discovery.
-			if ( movedLi ) {
-				movedLi.setAttribute( 'aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown' );
-			}
-
-			// Reuse the existing debounced autosave: buildConfig() reads the new DOM order.
-			scheduleAutosave();
-		} );
+		// Reuse the existing debounced autosave: buildConfig() reads the new DOM order.
+		scheduleAutosave();
 	}
 
 	function selectItem( li, opts ) {
@@ -342,7 +375,8 @@
 		} );
 		selectedSlug = slug;
 		li.classList.add( 'maestro-selected' );
-		li.setAttribute( 'aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown' );
+		// The ▲/▼ panel buttons are the discoverable reorder affordance (OS-independent,
+		// Tab-reachable). No aria-keyshortcuts advertised — Alt+Arrow was macOS-broken.
 		populatePanel( slug );
 		closePopovers();
 		if ( opts.focusPanel && panel.rename ) {
@@ -356,14 +390,62 @@
 
 	/* ---------- toolbar + shared controls panel --------------------------- */
 
+	/**
+	 * Give a button the icon-only-ready structure required by Gap-2 compression.
+	 *
+	 * Appends to the button:
+	 *   1. An aria-hidden dashicon <span> (the visual glyph).
+	 *   2. A <span class="maestro-btn-label"> holding the visible text.
+	 *
+	 * Sets `aria-label` to the full human-readable label as the authoritative
+	 * accessible name at ALL widths (WCAG 4.1.2). At <=600px the CSS hides
+	 * .maestro-btn-label so only the dashicon shows; aria-label still provides
+	 * the name to AT.
+	 *
+	 * @param {HTMLButtonElement} btn    The button element to populate.
+	 * @param {string}            glyph  A dashicons-* class name.
+	 * @param {string}            label  The full human-readable label.
+	 */
+	function iconButton( btn, glyph, label ) {
+		btn.setAttribute( 'aria-label', label );
+		// Visible hover hint for sighted users now that the text label is hidden
+		// at all widths (the .maestro-btn-label span stays in the DOM for the
+		// accessible name fallback, but is display:none via CSS).
+		btn.setAttribute( 'title', label );
+
+		var icon = el( 'span', 'dashicons ' + glyph );
+		icon.setAttribute( 'aria-hidden', 'true' );
+		btn.appendChild( icon );
+
+		var labelSpan = el( 'span', 'maestro-btn-label', label );
+		btn.appendChild( labelSpan );
+	}
+
 	function buildToolbar() {
 		var bar = el( 'div', 'maestro-toolbar' );
 
+		// Persistent mode indicator — NOT a live region, text never changes (UX-03).
+		// Icon-only (green pencil) to reclaim toolbar width; the accessible name is
+		// carried by aria-label and a hidden .maestro-btn-label span, with a title
+		// tooltip for sighted users. The green pencil is the non-colour shape cue.
+		var modeEl = el( 'div', 'maestro-mode-label' );
+		modeEl.setAttribute( 'aria-label', I.modeLabel );
+		modeEl.setAttribute( 'title', I.modeLabel );
+		var modeIcon = el( 'span', 'dashicons dashicons-edit maestro-mode-icon' );
+		modeIcon.setAttribute( 'aria-hidden', 'true' );
+		modeEl.appendChild( modeIcon );
+		modeEl.appendChild( el( 'span', 'maestro-btn-label', I.modeLabel ) );
+		bar.appendChild( modeEl );
+
+		// Transient save-status — aria-live, empty at idle so no announcement fires.
+		// Icon-only: the per-state ::before dashicon (spinner/check/warning) is the
+		// visible cue; the word ("Saving…"/"Saved"/…) lives in a screen-reader-only
+		// child so assistive tech still announces it via the live region.
 		statusEl = el( 'span', 'maestro-status maestro-status-idle' );
 		statusEl.setAttribute( 'role', 'status' );
 		statusEl.setAttribute( 'aria-live', 'polite' );
 		statusEl.setAttribute( 'aria-atomic', 'true' );
-		statusEl.textContent = I.idle;
+		statusEl.appendChild( el( 'span', 'maestro-status-text screen-reader-text' ) );
 		bar.appendChild( statusEl );
 
 		// Shared panel — empty/hidden until something is selected.
@@ -376,10 +458,19 @@
 		// context; `screen-reader-text` is WordPress admin's always-present SR class.
 		var label = el( 'span', 'maestro-panel-label screen-reader-text' );
 
-		var renameField = el( 'label', 'maestro-panel-field' );
-		renameField.appendChild( document.createTextNode( I.rename + ' ' ) );
+		// Accessible name for the rename input. WCAG 2.5.3 (Label in Name): the
+		// accessible name must contain the VISIBLE label text — which here is the
+		// placeholder "Menu label" (the only visible hint when the field is empty) —
+		// so speech-control users who say "Menu label" reach this control. A
+		// placeholder alone is NOT an accessible name, so the visually-hidden <label>
+		// carries the same string.
+		var renameLabel = el( 'label', 'screen-reader-text' );
+		renameLabel.setAttribute( 'for', 'maestro-rename-field' );
+		renameLabel.textContent = I.renamePlaceholder;
 		var rename = el( 'input', 'maestro-rename-input' );
 		rename.type = 'text';
+		rename.id = 'maestro-rename-field';
+		rename.placeholder = I.renamePlaceholder;
 		rename.addEventListener( 'keydown', function ( e ) {
 			if ( e.key === 'Enter' ) {
 				e.preventDefault();
@@ -390,11 +481,32 @@
 			}
 		} );
 		rename.addEventListener( 'blur', commitRename );
-		renameField.appendChild( rename );
+
+		// ▲/▼ reorder buttons — Tab-reachable from the rename input, OS-independent.
+		// These are the primary reorder affordance; the existing Alt+Arrow path remains
+		// in the keyboard handler for backward-compat but is no longer advertised via
+		// aria-keyshortcuts (it was macOS-broken). Focus stays on the button after a
+		// move (the button lives in the fixed toolbar, not in #adminmenu, so insertBefore
+		// does not detach it) — repeated clicks chain correctly.
+		var moveUp   = el( 'button', 'button maestro-move-up' );
+		moveUp.type  = 'button';
+		iconButton( moveUp, 'dashicons-arrow-up-alt2', I.moveUp );
+		moveUp.addEventListener( 'click', function ( e ) {
+			e.preventDefault();
+			moveSelected( 'up' );
+		} );
+
+		var moveDown   = el( 'button', 'button maestro-move-down' );
+		moveDown.type  = 'button';
+		iconButton( moveDown, 'dashicons-arrow-down-alt2', I.moveDown );
+		moveDown.addEventListener( 'click', function ( e ) {
+			e.preventDefault();
+			moveSelected( 'down' );
+		} );
 
 		var iconBtn = el( 'button', 'button maestro-icon-btn' );
 		iconBtn.type = 'button';
-		iconBtn.textContent = I.icon;
+		iconButton( iconBtn, 'dashicons-art', I.icon );
 		iconBtn.addEventListener( 'click', function ( e ) {
 			e.preventDefault();
 			openIconPicker( iconBtn );
@@ -402,7 +514,7 @@
 
 		var visBtn = el( 'button', 'button maestro-vis-btn' );
 		visBtn.type = 'button';
-		visBtn.textContent = I.visibility;
+		iconButton( visBtn, 'dashicons-visibility', I.visibility );
 		visBtn.addEventListener( 'click', function ( e ) {
 			e.preventDefault();
 			openVisibilityPicker( visBtn );
@@ -410,14 +522,19 @@
 
 		var resetItemBtn = el( 'button', 'button maestro-reset-item' );
 		resetItemBtn.type = 'button';
-		resetItemBtn.textContent = I.resetItem;
+		iconButton( resetItemBtn, 'dashicons-undo', I.resetItem );
 		resetItemBtn.addEventListener( 'click', resetSelected );
 
 		// BUG-02: the rename input comes first so its left edge is fixed and never
 		// shifts as the selected item's name length changes; the breadcrumb label
 		// (kept for "what is targeted" context) sits to its right.
-		p.appendChild( renameField );
+		// Move buttons come last in DOM order — after rename input — so Tab order is:
+		// rename → ▲ → ▼ → Icon → Visibility → Reset Item.
+		p.appendChild( renameLabel );
+		p.appendChild( rename );
 		p.appendChild( label );
+		p.appendChild( moveUp );
+		p.appendChild( moveDown );
 		p.appendChild( iconBtn );
 		p.appendChild( visBtn );
 		p.appendChild( resetItemBtn );
@@ -427,6 +544,8 @@
 			root:     p,
 			label:    label,
 			rename:   rename,
+			moveUp:   moveUp,
+			moveDown: moveDown,
 			iconBtn:  iconBtn,
 			visBtn:   visBtn,
 			resetBtn: resetItemBtn,
@@ -434,11 +553,17 @@
 
 		var right = el( 'div', 'maestro-toolbar-right' );
 
-		var resetAll = el( 'button', 'button maestro-reset-all', I.resetAll );
+		// Icon-only like the panel controls. Distinct glyphs: image-rotate (restore
+		// everything) for Reset All vs the panel's undo (single-item) Reset Item;
+		// no-alt (×) for Exit. aria-label + title carry the name; Reset All is still
+		// guarded by the confirm dialog in doResetAll().
+		var resetAll = el( 'button', 'button maestro-reset-all' );
 		resetAll.type = 'button';
+		iconButton( resetAll, 'dashicons-backup', I.resetAll );
 		resetAll.addEventListener( 'click', doResetAll );
 
-		var exit = el( 'a', 'button maestro-exit', I.exit );
+		var exit = el( 'a', 'button maestro-exit' );
+		iconButton( exit, 'dashicons-arrow-left-alt', I.exit );
 		exit.href = D.exitUrl;
 		exit.addEventListener( 'click', onExit );
 
@@ -464,11 +589,18 @@
 		// Icon picker is top-level only; submenu items have no icon column.
 		panel.iconBtn.style.display = m.isSub ? 'none' : '';
 
-		// Reflect modified state on the reset button so it is discoverable in
-		// context: emphasised when the item is actually modified, subdued otherwise.
+		// Reflect modified state on the reset button: amber + enabled when modified,
+		// dimmed + disabled when there is nothing to reset.
 		var def = m.isSub ? pristineSub( slug ) : pristineTop( slug );
-		var isModified = window.maestroLogic.diffItem( m, def ).modified;
+		updateResetButton( slug, window.maestroLogic.diffItem( m, def ).modified );
+	}
+
+	// Sync the per-item Reset button to the selected item's modified state so its
+	// enabled/amber state means "you have changes to undo".
+	function updateResetButton( slug, isModified ) {
+		if ( ! panel.resetBtn || slug !== selectedSlug ) { return; }
 		panel.resetBtn.classList.toggle( 'is-modified', isModified );
+		panel.resetBtn.disabled = ! isModified;
 	}
 
 	/* ---------- rename (single, idempotent) -------------------------------- */
@@ -954,14 +1086,16 @@
 
 	function setStatus( state ) {
 		if ( ! statusEl ) { return; }
+		// Class change drives the visible ::before glyph; the word goes into the
+		// SR-only child (not statusEl.textContent, which would wipe that child and
+		// render the word visibly). The live region still announces the change.
 		statusEl.className = 'maestro-status maestro-status-' + state;
-		statusEl.textContent =
-			state === 'saving' ? I.saving :
-			state === 'saved'  ? I.saved  :
-			state === 'error'  ? I.saveError :
-			I.idle;
+		var label = window.maestroLogic.modeStatusLabel( state, I );
+		var textEl = statusEl.querySelector( '.maestro-status-text' );
+		if ( textEl ) { textEl.textContent = label; }
+		statusEl.setAttribute( 'title', label ); // hover hint reflects state ('' at idle)
 		if ( state === 'saved' || state === 'error' ) {
-			speak( statusEl.textContent );
+			speak( label );
 		}
 	}
 
@@ -1023,26 +1157,69 @@
 			return doAutosave(); // captures edits made while the last POST was in flight
 		}
 		setStatus( ok ? 'saved' : 'error' );
+		inFlight = null;
+		// The "Saved" tile is transient — fade it back to idle so the toolbar
+		// settles to just the persistent mode indicator. An error stays put until
+		// the next change. A new save (which sets 'saving') cancels this via the
+		// state guard inside the callback.
+		if ( savedClearTimer ) { clearTimeout( savedClearTimer ); }
+		if ( ok ) {
+			savedClearTimer = setTimeout( function () {
+				if ( statusEl && statusEl.classList.contains( 'maestro-status-saved' ) ) {
+					setStatus( 'idle' );
+				}
+			}, 2000 );
+		}
 		return null;
+	}
+
+	function waitForSaveIdle() {
+		if ( saveTimer ) {
+			return flushAutosave();
+		}
+		return inFlight || Promise.resolve();
+	}
+
+	function cancelQueuedAutosave() {
+		if ( saveTimer ) {
+			clearTimeout( saveTimer );
+			saveTimer = null;
+		}
+		savePending = false;
 	}
 
 	function doResetAll( e ) {
 		e.preventDefault();
 		if ( ! window.confirm( I.confirmAll ) ) { return; }
-		fetch( D.restUrl, {
-			method:      'DELETE',
-			headers:     { 'X-WP-Nonce': D.nonce },
-			credentials: 'same-origin'
-		} )
-			.then( function () { window.location.reload(); } )
-			.catch( function () { setStatus( 'error' ); } );
+
+		var button = e.currentTarget;
+		if ( button ) { button.disabled = true; }
+		setStatus( 'saving' );
+		cancelQueuedAutosave();
+
+		( inFlight || Promise.resolve() )
+			.then( function () {
+				return fetch( D.restUrl, {
+					method:      'DELETE',
+					headers:     { 'X-WP-Nonce': D.nonce },
+					credentials: 'same-origin'
+				} );
+			} )
+			.then( function ( r ) {
+				if ( ! r.ok ) { throw new Error( 'HTTP ' + r.status ); }
+				window.location.reload();
+			} )
+			.catch( function () {
+				if ( button ) { button.disabled = false; }
+				setStatus( 'error' );
+			} );
 	}
 
 	function onExit( e ) {
-		// If there's pending work, flush it before navigating so nothing is lost.
-		if ( saveTimer ) {
+		// If there's pending or active work, flush/wait before navigating so nothing is lost.
+		if ( saveTimer || inFlight ) {
 			e.preventDefault();
-			flushAutosave().then( function () {
+			waitForSaveIdle().then( function () {
 				window.location.href = D.exitUrl;
 			} );
 		}
@@ -1058,14 +1235,18 @@
 	 * Uses i18n strings I.firstRun / I.firstRunDismiss from the localized payload.
 	 */
 	function buildFirstRunCue() {
-		var seen = false;
+		// Gate on the Plan-01 seam. Access window.localStorage INSIDE try/catch:
+		// in blocked/partitioned-storage browsers the getter itself throws a
+		// SecurityError (before firstRunSeen's own guard can run), which would
+		// otherwise escape and abort edit-mode init. Treat any throw as "seen" so
+		// the cue is simply skipped for those users.
+		var firstRunCueSeen;
 		try {
-			seen = window.localStorage.getItem( 'maestroFirstRunDone' ) === '1';
+			firstRunCueSeen = window.maestroLogic.firstRunSeen( window.localStorage );
 		} catch ( storageErr ) {
-			// Private-browsing or blocked localStorage — skip the cue silently.
-			return;
+			firstRunCueSeen = true;
 		}
-		if ( seen ) { return; }
+		if ( firstRunCueSeen ) { return; }
 
 		var cue = el( 'div', 'maestro-firstrun' );
 		cue.setAttribute( 'role', 'note' );
@@ -1075,6 +1256,18 @@
 		var dismissBtn = el( 'button', 'maestro-firstrun-dismiss', I.firstRunDismiss );
 		dismissBtn.type = 'button';
 
+		// Pulse the first editable top-level menu item to teach the core gesture.
+		// querySelector is called after init() has stamped .maestro-item on all items.
+		var firstItem = document.querySelector( '#adminmenu > li.menu-top.maestro-item' );
+		if ( firstItem ) {
+			firstItem.classList.add( 'maestro-firstrun-pulse' );
+			// Motion case: remove the class once the one-shot animation completes.
+			firstItem.addEventListener( 'animationend', function onEnd() {
+				firstItem.classList.remove( 'maestro-firstrun-pulse' );
+				firstItem.removeEventListener( 'animationend', onEnd );
+			} );
+		}
+
 		function dismiss() {
 			try {
 				window.localStorage.setItem( 'maestroFirstRunDone', '1' );
@@ -1082,6 +1275,9 @@
 				// Storage unavailable — still remove the element; just won't persist.
 			}
 			cue.remove();
+			// CRITICAL: under prefers-reduced-motion, animationend never fires, so
+			// the pulse class must also be removed here (Pitfall 1 / Plan-03 spec).
+			if ( firstItem ) { firstItem.classList.remove( 'maestro-firstrun-pulse' ); }
 		}
 
 		dismissBtn.addEventListener( 'click', dismiss );
@@ -1094,6 +1290,14 @@
 
 		cue.appendChild( text );
 		cue.appendChild( dismissBtn );
+
+		// Sit the cue flush above the toolbar regardless of the toolbar's height.
+		// UX-07's 44px tap targets make the ≤782px toolbar taller than the CSS
+		// default offset (and it can wrap), so measure the real height rather than
+		// trusting a fixed value — keeps the cue from being covered by the toolbar.
+		var toolbarEl = document.querySelector( '.maestro-toolbar' );
+		if ( toolbarEl ) { cue.style.bottom = toolbarEl.offsetHeight + 'px'; }
+
 		document.body.appendChild( cue );
 	}
 
