@@ -13,7 +13,11 @@
  *       '<slug>' => [
  *           'title'        => 'Custom Title',          // optional
  *           'icon'         => 'dashicons-foo',          // optional, top-level only
- *           'hidden_roles' => [ 'author', 'editor' ],   // optional, roles that DON'T see it
+ *           'hidden_roles'        => [ 'author', 'editor' ], // optional, roles that DON'T see it
+ *           'child_hidden_roles'  => [ 'editor' ],           // optional, top-level only: hides
+ *                                                             // ALL live children from these
+ *                                                             // roles, independent of whether
+ *                                                             // this parent is itself hidden.
  *       ],
  *   ],
  *   'top_order' => [ '<slug>', '<slug>', ... ],          // desired top-level order
@@ -63,6 +67,24 @@ class Config {
 	const MAX_SUB_ORDER_CHILDREN = 200;
 
 	/**
+	 * Maximum number of parent entries in 'sub_order' (bounds the outer loop the
+	 * same way MAX_ITEMS bounds 'items' — a real admin has well under 200 menus).
+	 *
+	 * @var int
+	 */
+	const MAX_SUB_ORDER_PARENTS = 200;
+
+	/**
+	 * Maximum byte length of any single stored slug (item key, top_order entry,
+	 * or sub_order parent/child). A real WP admin slug — even a query-arg URL —
+	 * is well under 256 bytes; the ceiling is generous headroom while still
+	 * bounding a hostile multi-KB slug.
+	 *
+	 * @var int
+	 */
+	const MAX_SLUG_BYTES = 512;
+
+	/**
 	 * Maximum number of hidden roles per item (far above any real site's role count).
 	 *
 	 * @var int
@@ -77,6 +99,31 @@ class Config {
 	 * @var int
 	 */
 	const MAX_DATA_URI_BYTES = 131072;
+
+	/**
+	 * Maximum byte length of a 'url'-form icon (http(s)/protocol-relative/
+	 * root-relative image URL). 2 KB is above the practical browser URL limit,
+	 * so it never rejects a real image URL while bounding a hostile multi-KB
+	 * string the url branch would otherwise store without any length check.
+	 *
+	 * @var int
+	 */
+	const MAX_ICON_URL_BYTES = 2048;
+
+	/**
+	 * Aggregate ceiling on the serialized size of a stored config (1 MB).
+	 *
+	 * Generous by design: a realistic power-user config with a handful of
+	 * data-URI icons (each capped at MAX_DATA_URI_BYTES = 128 KB) stays well
+	 * under this — five 128 KB icons plus titles/roles is ~0.65 MB. The ceiling
+	 * exists only to refuse the pathological multi-MB payload (e.g. 200 max
+	 * items each carrying a 128 KB icon ≈ 25 MB) that would bloat the option
+	 * and every autoloaded read of it. An over-ceiling save is rejected whole
+	 * rather than truncated — a partial config is worse than the prior one.
+	 *
+	 * @var int
+	 */
+	const MAX_CONFIG_BYTES = 1048576;
 
 	/**
 	 * In-request cache of the option.
@@ -110,6 +157,16 @@ class Config {
 	 */
 	public function save( array $raw ) {
 		$clean = $this->sanitize( $raw );
+
+		// Aggregate ceiling: even with every per-field cap in place, a hostile
+		// payload could combine many large-but-legal fields into a multi-MB
+		// option. Refuse such a save whole (a truncated config is worse than the
+		// prior one) and leave the existing stored config untouched.
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Byte-size measurement only; $clean is our own sanitized scalar/array data (never unserialized), and serialize() mirrors how WP stores the option, so this is the truthful stored-size check.
+		if ( strlen( serialize( $clean ) ) > self::MAX_CONFIG_BYTES ) {
+			return $this->get();
+		}
+
 		update_option( MAESTRO_OPTION, $clean, false );
 		$this->cache = $clean;
 		return $clean;
@@ -157,18 +214,36 @@ class Config {
 
 		if ( ! empty( $raw['items'] ) && is_array( $raw['items'] ) ) {
 			foreach ( $raw['items'] as $slug => $item ) {
-				$slug  = $this->clean_slug( $slug );
+				// Qualified `parent>child` submenu keys: clean each half
+				// independently and recompose, rather than tag/trim-cleaning
+				// the raw string as a whole (Slug::is_qualified() is the same
+				// '>' contract used at resolve time in class-slug.php).
+				$is_qualified = Slug::is_qualified( $slug );
+				if ( $is_qualified ) {
+					list( $parent_half, $child_half ) = Slug::split_qualified( $slug );
+					$parent_half                      = $this->clean_slug( $parent_half );
+					$child_half                       = $this->clean_slug( $child_half );
+
+					if ( '' === $parent_half || '' === $child_half ) {
+						continue; // Malformed qualified key — skip, mirroring an empty bare slug.
+					}
+
+					$slug = $parent_half . Slug::QUALIFIED_SEPARATOR . $child_half;
+				} else {
+					$slug = $this->clean_slug( $slug );
+				}
+
 				$entry = array();
 
 				if ( isset( $item['title'] ) && '' !== trim( (string) $item['title'] ) ) {
-					$title = sanitize_text_field( $item['title'] );
-					if ( strlen( $title ) > self::MAX_TITLE_BYTES ) {
-						$title = substr( $title, 0, self::MAX_TITLE_BYTES );
-					}
+					$title          = self::truncate_bytes( sanitize_text_field( $item['title'] ), self::MAX_TITLE_BYTES );
 					$entry['title'] = $title;
 				}
 
-				if ( isset( $item['icon'] ) ) {
+				// Icons stay top-level only — WP submenu rows have no icon
+				// slot, so a qualified (submenu) key never carries one even
+				// if the incoming payload sent one.
+				if ( isset( $item['icon'] ) && ! $is_qualified ) {
 					$icon = self::sanitize_icon( $item['icon'] );
 					if ( '' !== $icon ) {
 						$entry['icon'] = $icon;
@@ -184,6 +259,24 @@ class Config {
 					}
 					if ( $roles ) {
 						$entry['hidden_roles'] = $roles;
+					}
+				}
+
+				// COMPAT-10 (REVISED): child_hidden_roles is a per-PARENT
+				// (top-level) concept only — a qualified submenu key never
+				// carries it, mirroring the icon rule above. Independent of
+				// the parent's own hidden_roles: hides ALL of the parent's
+				// live children from these roles, with the parent left
+				// visible. Same shape/caps as hidden_roles.
+				if ( ! $is_qualified && ! empty( $item['child_hidden_roles'] ) && is_array( $item['child_hidden_roles'] ) ) {
+					$roles = array_values(
+						array_intersect( array_map( 'sanitize_key', $item['child_hidden_roles'] ), $valid_roles )
+					);
+					if ( count( $roles ) > self::MAX_HIDDEN_ROLES ) {
+						$roles = array_slice( $roles, 0, self::MAX_HIDDEN_ROLES );
+					}
+					if ( $roles ) {
+						$entry['child_hidden_roles'] = $roles;
 					}
 				}
 
@@ -212,6 +305,9 @@ class Config {
 						0,
 						self::MAX_SUB_ORDER_CHILDREN
 					);
+					if ( count( $out['sub_order'] ) >= self::MAX_SUB_ORDER_PARENTS ) {
+						break; // Deterministic: first N parents in incoming object order win.
+					}
 				}
 			}
 		}
@@ -228,8 +324,50 @@ class Config {
 	 * @return string
 	 */
 	private function clean_slug( $slug ) {
-		$slug = wp_strip_all_tags( (string) $slug );
-		return trim( $slug );
+		$slug = trim( wp_strip_all_tags( (string) $slug ) );
+		// Bound a hostile multi-KB slug; a real admin slug is far shorter.
+		return self::truncate_bytes( $slug, self::MAX_SLUG_BYTES );
+	}
+
+	/**
+	 * Truncate to a BYTE ceiling without splitting a UTF-8 character.
+	 *
+	 * The bounds here are deliberately byte-based (storage-truthful — they cap
+	 * what lands in wp_options), but a bare substr() at a byte offset can cut a
+	 * multibyte character in half and leave invalid UTF-8 in the stored config.
+	 * That is not merely cosmetic downstream: Title::replace_label()'s
+	 * markup-free fast path runs the stored label through htmlspecialchars()
+	 * with an explicit flag set, and htmlspecialchars() returns an EMPTY STRING
+	 * for invalid UTF-8 — so a CJK/emoji label truncated mid-character rendered
+	 * as a BLANK menu item rather than a slightly-clipped one.
+	 *
+	 * mb_strcut() is exactly this operation (byte ceiling, character boundary).
+	 * mbstring is near-universal but not guaranteed by WordPress, so the
+	 * fallback chops back at most three bytes until the string is valid UTF-8,
+	 * tested with a PCRE /u match (no mbstring dependency). The bound keeps an
+	 * already-invalid input from being eaten byte by byte.
+	 *
+	 * @param string $value     Value to truncate.
+	 * @param int    $max_bytes Byte ceiling.
+	 * @return string
+	 */
+	private static function truncate_bytes( $value, $max_bytes ) {
+		if ( strlen( $value ) <= $max_bytes ) {
+			return $value;
+		}
+
+		if ( function_exists( 'mb_strcut' ) ) {
+			return mb_strcut( $value, 0, $max_bytes, 'UTF-8' );
+		}
+
+		$cut = substr( $value, 0, $max_bytes );
+		for ( $i = 0; $i < 3 && '' !== $cut; $i++ ) {
+			if ( preg_match( '//u', $cut ) ) {
+				break;
+			}
+			$cut = substr( $cut, 0, -1 );
+		}
+		return $cut;
 	}
 
 	/**
@@ -309,6 +447,9 @@ class Config {
 				}
 				return $icon; // Format-validated above; safe as a background-image source.
 			case 'url':
+				if ( strlen( $icon ) > self::MAX_ICON_URL_BYTES ) {
+					return ''; // Over-limit: a real image URL is far shorter — reject the hostile string.
+				}
 				$url = esc_url_raw( $icon, array( 'http', 'https' ) );
 				return $url ? $url : '';
 			default:
