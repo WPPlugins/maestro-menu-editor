@@ -93,6 +93,20 @@ class Config {
 	const MAX_HIDDEN_ROLES = 50;
 
 	/**
+	 * Maximum number of hidden users per item, per axis (ROLE-02).
+	 *
+	 * Deliberately the same ceiling as MAX_HIDDEN_ROLES. Unlike roles, a site can
+	 * legitimately have far more users than this cap — but per-user hiding targets
+	 * named individuals, and a rule naming more than 50 of them is a role rule
+	 * expressed the hard way. The cap bounds the stored payload the same way
+	 * MAX_HIDDEN_ROLES does, and the picker is an async search precisely so it
+	 * never invites bulk-selecting a whole user base.
+	 *
+	 * @var int
+	 */
+	const MAX_HIDDEN_USERS = 50;
+
+	/**
 	 * Maximum byte length of a data-URI icon (128 KB raw string).
 	 * ~57x the largest bundled Bootstrap icon (2,242 bytes). A truncated
 	 * base64 string is corrupt, so over-limit data-URIs are dropped to ''.
@@ -208,8 +222,89 @@ class Config {
 	 * @return void
 	 */
 	public function reset() {
+		// ROLE-02 — "Reset All" is still gated only by capability(), so a
+		// delegated editor without `list_users` can reach it. Wiping wholesale
+		// would let them destroy per-user rules they are not permitted to write,
+		// which is the same authorization boundary sanitize() enforces on save —
+		// and a boundary that holds on one endpoint and not the other is not a
+		// boundary. Reset All therefore means "reset everything you can affect".
+		//
+		// An administrator is unaffected: they hold `list_users`, so $protected is
+		// empty and this is the plain wipe it has always been.
+		$protected = current_user_can( 'list_users' )
+			? array()
+			: $this->protected_user_axes( function_exists( 'admin_url' ) ? admin_url( '' ) : '' );
+
+		if ( $protected ) {
+			$items = array();
+			foreach ( $protected as $entry ) {
+				$items[ $entry['slug'] ] = $entry['axes'];
+			}
+			update_option(
+				MAESTRO_OPTION,
+				array(
+					'schema_version' => self::SCHEMA_VERSION,
+					'items'          => $items,
+					'top_order'      => array(),
+					'sub_order'      => array(),
+				),
+				false
+			);
+			$this->cache = null;
+			return;
+		}
+
 		delete_option( MAESTRO_OPTION );
 		$this->cache = array();
+	}
+
+	/**
+	 * Stored per-user axes the CURRENT user has no authority to write, indexed by
+	 * normalized slug. (ROLE-02)
+	 *
+	 * Returns `[ normalized_key => [ 'slug' => stored_slug, 'axes' => [...] ] ]`,
+	 * carrying the original slug so a restored entry lands under the key it was
+	 * stored with rather than a canonicalised one.
+	 *
+	 * Indexed by NORMALIZED key on purpose: a payload may name the same item in
+	 * an equivalent-but-different form (`upload.php?ver=9` for a rule stored as
+	 * `upload.php`), which is the expected state after a plugin bumps a cache
+	 * buster — slug drift is precisely what Slug::normalize() exists for. Keying
+	 * raw would let both spellings survive into storage, and two keys normalizing
+	 * to one item are ambiguous, which the Axis-1 guard resolves to "apply
+	 * nothing": the rule would be present but inert while the config looked fine.
+	 *
+	 * @param string $base Admin base for Slug::normalize_qualified().
+	 * @return array<string, array{slug: string, axes: array}>
+	 */
+	private function protected_user_axes( $base ) {
+		$existing = $this->get();
+		$items    = isset( $existing['items'] ) ? $existing['items'] : array();
+		$out      = array();
+
+		foreach ( $items as $slug => $entry ) {
+			$axes = array();
+			if ( ! empty( $entry['hidden_users'] ) ) {
+				$axes['hidden_users'] = $entry['hidden_users'];
+			}
+			if ( ! empty( $entry['child_hidden_users'] ) ) {
+				$axes['child_hidden_users'] = $entry['child_hidden_users'];
+			}
+			if ( ! $axes ) {
+				continue;
+			}
+
+			$nk = Slug::normalize_qualified( (string) $slug, $base );
+			if ( '' === $nk || isset( $out[ $nk ] ) ) {
+				continue; // Unresolvable or already claimed by an earlier key.
+			}
+			$out[ $nk ] = array(
+				'slug' => $slug,
+				'axes' => $axes,
+			);
+		}
+
+		return $out;
 	}
 
 	/**
@@ -266,6 +361,49 @@ class Config {
 		);
 
 		$valid_roles = array_keys( wp_roles()->get_names() );
+
+		// ROLE-02 — SERVER-SIDE gate on the per-user axes.
+		//
+		// Hiding the picker in the editor is not a control: the REST save is
+		// gated by capability(), not by `list_users`, so a delegated editor
+		// without `list_users` could POST guessed IDs directly and then read the
+		// display names back out of the decorated editor model — enumerating
+		// users through Maestro that core would not let them enumerate. The gate
+		// therefore lives here, where the write actually happens.
+		//
+		// Such a saver does not have their existing rules DELETED either: the
+		// autosave is full-replace, so silently dropping the axes would let any
+		// unrelated edit wipe an administrator's per-user rules. Stored values
+		// are preserved verbatim instead — the saver can neither add nor destroy.
+		//
+		// The protection is ONE mechanism, deliberately. It was three (preserve
+		// the submitted item, restore the omitted one, merge an equivalent key)
+		// and each was added to patch a path the previous one missed — which is
+		// exactly why a fourth path (starving the item cap with junk entries)
+		// still got through. A single map, keyed by NORMALIZED slug and given
+		// reserved capacity below, has no seams for the next path to slip
+		// between.
+		$base             = function_exists( 'admin_url' ) ? admin_url( '' ) : '';
+		$can_target_users = current_user_can( 'list_users' );
+		$protected        = $can_target_users ? array() : $this->protected_user_axes( $base );
+
+		// Validate the incoming IDs with ONE bounded query rather than loading
+		// every user ID on the site. The payload caps each axis at
+		// MAX_HIDDEN_USERS, so `include` stays small — whereas an unbounded
+		// get_users() would make every later autosave pay for a full user-table
+		// scan on a large site, forever, once a single per-user rule exists.
+		$valid_users = $can_target_users
+			? $this->valid_user_ids( self::candidate_user_ids( $raw ) )
+			: array();
+
+		// RESERVE capacity for the protected rules before the payload loop runs.
+		// Without this, a payload of MAX_ITEMS junk entries fills every slot and
+		// the protected rules have nowhere to land — silent destruction by a
+		// saver with no authority to write them, achieved with a single crafted
+		// POST. Reserving keeps the stored total bounded by MAX_ITEMS exactly as
+		// before, and simply means abusive filler is what gets dropped rather
+		// than an administrator's rules.
+		$item_budget = self::MAX_ITEMS - count( $protected );
 
 		if ( ! empty( $raw['items'] ) && is_array( $raw['items'] ) ) {
 			foreach ( $raw['items'] as $slug => $item ) {
@@ -335,13 +473,56 @@ class Config {
 					}
 				}
 
+				// ROLE-02: the per-user analog of hidden_roles. Valid at BOTH key
+				// scopes (bare top-level and qualified submenu), exactly as
+				// hidden_roles is — only the child_* axis below is parent-only.
+				if ( ! $can_target_users ) {
+					// Saver cannot target users: attach whatever was stored for
+					// this item and ignore what the payload claims. Matched on the
+					// NORMALIZED key so an equivalent spelling of the same slug
+					// (`upload.php?ver=9` vs `upload.php`) lands here rather than
+					// producing a second entry later — two keys normalizing to one
+					// item are ambiguous, and the Axis-1 guard resolves ambiguity
+					// to "apply nothing", which would leave the rule stored but
+					// inert while the config still looked healthy.
+					$nk = Slug::normalize_qualified( (string) $slug, $base );
+					if ( '' !== $nk && isset( $protected[ $nk ] ) ) {
+						$entry = array_merge( $entry, $protected[ $nk ]['axes'] );
+						unset( $protected[ $nk ] ); // Claimed; do not re-add below.
+					}
+				} else {
+					if ( ! empty( $item['hidden_users'] ) && is_array( $item['hidden_users'] ) ) {
+						$users = $this->clean_user_ids( $item['hidden_users'], $valid_users );
+						if ( $users ) {
+							$entry['hidden_users'] = $users;
+						}
+					}
+
+					// ROLE-02: the per-user analog of child_hidden_roles. Per-PARENT
+					// (top-level) only — a qualified submenu key has no children, so
+					// the axis is dropped there under the same guard.
+					if ( ! $is_qualified && ! empty( $item['child_hidden_users'] ) && is_array( $item['child_hidden_users'] ) ) {
+						$users = $this->clean_user_ids( $item['child_hidden_users'], $valid_users );
+						if ( $users ) {
+							$entry['child_hidden_users'] = $users;
+						}
+					}
+				}
+
 				if ( $entry ) {
 					$out['items'][ $slug ] = $entry;
-					if ( count( $out['items'] ) >= self::MAX_ITEMS ) {
+					if ( count( $out['items'] ) >= $item_budget ) {
 						break; // Deterministic: first N slugs in incoming object order win.
 					}
 				}
 			}
+		}
+
+		// Anything still unclaimed names an item the payload never mentioned (in
+		// any spelling). Its entry exists only to hold the rule, so re-create it.
+		// The budget reserved above guarantees room.
+		foreach ( $protected as $unclaimed ) {
+			$out['items'][ $unclaimed['slug'] ] = $unclaimed['axes'];
 		}
 
 		if ( ! empty( $raw['top_order'] ) && is_array( $raw['top_order'] ) ) {
@@ -382,6 +563,105 @@ class Config {
 		$slug = trim( wp_strip_all_tags( (string) $slug ) );
 		// Bound a hostile multi-KB slug; a real admin slug is far shorter.
 		return self::truncate_bytes( $slug, self::MAX_SLUG_BYTES );
+	}
+
+	/**
+	 * Every user ID the incoming payload mentions on either per-user axis.
+	 *
+	 * Read straight off the raw payload so the validating query below can be
+	 * bounded by what was actually submitted (at most MAX_HIDDEN_USERS per axis
+	 * per item) instead of by the size of the site's user table.
+	 *
+	 * @param array $raw Raw payload.
+	 * @return int[]
+	 */
+	private static function candidate_user_ids( array $raw ) {
+		$ids = array();
+		if ( empty( $raw['items'] ) || ! is_array( $raw['items'] ) ) {
+			return $ids;
+		}
+		foreach ( $raw['items'] as $item ) {
+			if ( ! is_array( $item ) ) {
+				continue;
+			}
+			foreach ( array( 'hidden_users', 'child_hidden_users' ) as $axis ) {
+				if ( empty( $item[ $axis ] ) || ! is_array( $item[ $axis ] ) ) {
+					continue;
+				}
+				foreach ( $item[ $axis ] as $id ) {
+					if ( is_scalar( $id ) && (int) $id > 0 ) {
+						$ids[] = (int) $id;
+					}
+				}
+			}
+		}
+		return array_values( array_unique( $ids ) );
+	}
+
+	/**
+	 * Which of the given candidate IDs belong to a live user (ROLE-02).
+	 *
+	 * Bounded by the candidate list via `include`, NOT a full user-ID scan. The
+	 * autosave is full-replace and preserves existing per-user axes, so an
+	 * unbounded query would make every later save on a large site pay for a
+	 * whole-user-table read once a single per-user rule exists anywhere.
+	 *
+	 * @param int[] $candidates IDs mentioned by the payload.
+	 * @return int[]
+	 */
+	private function valid_user_ids( array $candidates ) {
+		if ( ! $candidates ) {
+			return array(); // No per-user axis in the payload — no query at all.
+		}
+		return array_map(
+			'intval',
+			(array) get_users(
+				array(
+					'include' => $candidates,
+					'fields'  => 'ID',
+					'number'  => count( $candidates ),
+				)
+			)
+		);
+	}
+
+	/**
+	 * Clean a raw per-user axis into stored form (ROLE-02).
+	 *
+	 * Mirrors the hidden_roles pipeline — coerce, intersect against what is live,
+	 * then cap — so both axes self-heal identically: an ID whose user is deleted
+	 * simply stops matching, and nothing is ever written to the user.
+	 *
+	 * Order matters. The intersect runs BEFORE the cap so the ceiling counts
+	 * usable IDs; capping first could spend all 50 slots on IDs that resolve to
+	 * nobody and silently drop the real targets.
+	 *
+	 * @param array $raw_ids     Incoming IDs (ints or numeric strings).
+	 * @param int[] $valid_users Live user IDs from live_user_ids().
+	 * @return int[]
+	 */
+	private function clean_user_ids( $raw_ids, array $valid_users ) {
+		$ids = array();
+		foreach ( (array) $raw_ids as $id ) {
+			// Arrays/objects/null never coerce meaningfully — (int) would turn
+			// them into 1 or 0 and invent a target the client never sent.
+			if ( ! is_scalar( $id ) ) {
+				continue;
+			}
+			$id = (int) $id;
+			if ( $id > 0 ) {
+				$ids[] = $id;
+			}
+		}
+
+		$ids = array_values( array_unique( $ids ) );
+		$ids = array_values( array_intersect( $ids, $valid_users ) );
+
+		if ( count( $ids ) > self::MAX_HIDDEN_USERS ) {
+			$ids = array_slice( $ids, 0, self::MAX_HIDDEN_USERS );
+		}
+
+		return $ids;
 	}
 
 	/**

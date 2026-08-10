@@ -4,7 +4,7 @@ Donate link: https://github.com/sponsors/dknauss
 Tags: admin menu, admin menu editor, menu editor, hide menu items, menu icons
 Requires at least: 6.4
 Tested up to: 7.0
-Stable tag: 1.4.1
+Stable tag: 1.5.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -27,6 +27,7 @@ Maestro's enhancements are only activated for logged-in users with an Administra
 * **Reorder** items by dragging (top-level items among themselves, submenu items within their parent), or with the keyboard (`Alt`+`Arrow`).
 * **Swap icons** on top-level items. The icon picker offers Dashicons and bundled Bootstrap Icons with search. It accepts any of WordPress's four native icon forms (dashicon, "none", base64 image data-URI, or an image URL).
 * **Hide** items from chosen roles — including administrators. Custom roles registered by other plugins ([User Role Editor](https://wordpress.org/plugins/user-role-editor/), [Members](https://wordpress.org/plugins/members/), etc.) appear automatically.
+* **Hide items from specific people**, by name, when a role is the wrong unit — one person on a shared role who doesn't need a particular tool. Search for someone in the visibility popover and add them; a parent's sub-items can be hidden per person too, with the parent left visible. Like every other hide in Maestro, this is cosmetic only: the page still loads by URL for anyone authorized to see it.
 * **Reset** a single item to its WordPress default, or reset everything at once.
 
 Changes are **global** — one configuration applies to everyone. Your custom menu configuration is stored as a sparse delta (just the differences) layered over the menu WordPress builds on each load. Nothing is rebuilt or duplicated, so a reset simply removes the delta, and the original menu returns. 
@@ -63,8 +64,26 @@ bookmarking its URL. Real access is governed by each page's registered capabilit
 
 = Do my changes affect everyone, or just me? =
 
-Everyone. Maestro stores one global configuration that applies to all users; it is not per-user. Per-role *visibility* lets you hide items from specific roles,
-but the rename/reorder/icon changes themselves are global.
+Everyone. Maestro stores one global configuration that applies to all users. *Visibility* is the exception: you can hide items from chosen roles, or from
+named individuals, so what each person sees can differ. The rename/reorder/icon changes themselves are global.
+
+= Can I hide something from just one person? =
+
+Yes. Alongside the role lists, the visibility popover has a search box for
+people. Type a name, pick them, and the item disappears from that person's menu
+only — everyone else with the same role still sees it. You can target several
+people, and on an item with children you can hide the sub-items per person while
+the parent stays visible.
+
+Use it when a role is the wrong unit: one editor on a team of editors who
+doesn't need a particular tool. If you find yourself adding the same person list
+to many items, a role is probably the better fit.
+
+Two notes. Targeting your own account is allowed — Maestro warns you, and you
+can always get back in, because the Edit Menu control lives in the admin bar and
+no hide rule can remove it. And on a multisite network, network super admins are
+exempt from person-targeted hides (role-targeted hides still apply to them, as
+they always have).
 
 = Can I hide items from administrators, too? =
 
@@ -94,7 +113,7 @@ their current parent.
 
 1. The inline editor — select any admin-menu item to edit it in place using the quiet, wp-admin-native toolbar and shared controls panel (rename, icon, visibility, reset). A single admin-bar toggle enters and exits edit mode — labelled "Edit Menu" when idle and "Exit Menu Editor" while editing.
 2. The icon picker: searchable Dashicons and bundled Bootstrap Icons tabs for swapping a top-level admin menu icon.
-3. Per-role visibility — open the visibility selector to hide an item from selected roles, and (on an item with children) to hide its sub-items independently while the parent stays visible. Cosmetic declutter, not access control.
+3. Visibility — open the selector to hide an item from selected roles or from named individuals, and (on an item with children) to hide its sub-items independently while the parent stays visible. Cosmetic declutter, not access control.
 4. A renamed item showing the transient "Saved" state — the indicator auto-clears to idle once the autosave settles.
 5. Reordering a top-level menu group by dragging — a live sortable-helper shows the item in motion.
 6. Reordering a submenu item using the ▲/▼ move controls — the OS-independent, keyboard-accessible reorder path.
@@ -136,6 +155,13 @@ menu grey and embedded as data-URIs; see `bin/generate-bootstrap-icons.mjs`.
 If Maestro saves you time or brings you or your clients the joy of a tidy admin menu, you can support its ongoing maintenance through [GitHub Sponsors](https://github.com/sponsors/dknauss).
 
 == Changelog ==
+
+= 1.5.0 =
+* **New: hide menu items from specific people, not just roles.** The visibility popover now has a search box for people alongside the role lists. Type a name, pick them, and the item disappears from that person's admin menu only — everyone else with the same role still sees it. You can target several people, and on an item with sub-items you can hide the sub-items per person while the parent stays visible. Use it when a role is the wrong unit: one editor on a team of editors who doesn't need a particular tool.
+* **Still cosmetic, exactly like hiding by role.** This changes what someone sees, never what they can do. A hidden page still opens normally for anyone who types its URL and holds the capability it requires, and no capability is added or removed by any rule. If you need to actually restrict access, pair Maestro with a capability manager — hiding a menu item is not a security measure.
+* Targeting your own account is allowed. Maestro warns you inline, and you can always undo it: the Edit Menu control lives in the WordPress toolbar where no rule can reach it, and a row you have hidden from yourself still appears while you are editing so you can remove the rule.
+* Targeting people requires the ability to list users. If you have handed Maestro to a custom role via the `maestro_capability` filter and that role cannot list users, the person search is hidden and hiding by role continues to work as before.
+* Known limitation: on a multisite network, network super admins are not affected by person-targeted hides. Role-targeted hides still apply to them, unchanged.
 
 = 1.4.1 =
 * **Fixed: editing a top-level item no longer changes a submenu item that happens to share its slug.** WordPress and many plugins register a submenu under the same slug as a top-level item — the "All Products" self-link under a custom post type, or a plugin shortcut that points at an existing top-level screen. Renaming or hiding the top-level item could carry to that submenu row as well. It now applies only to the item you edited. This completes the fix started in 1.4.0, which covered the reverse direction (editing a submenu never touched its parent).
@@ -194,6 +220,9 @@ If Maestro saves you time or brings you or your clients the joy of a tidy admin 
 * Editor: click-to-select with a shared panel, debounced single-flight autosave, and folded-mode neutralization.
 
 == Upgrade Notice ==
+
+= 1.5.0 =
+Adds hiding menu items from specific people, alongside hiding by role — on items and their sub-items. Still cosmetic only: a hidden page still opens by URL for anyone allowed to see it, and no capability changes. Existing role rules are untouched.
 
 = 1.4.1 =
 Fixes editing a top-level item also changing a submenu item that shares its slug (the "All Products" self-link shape, and plugin shortcuts pointing at an existing screen). If a submenu item was already renamed with its parent, that name is kept — select it and use Reset Item once.
