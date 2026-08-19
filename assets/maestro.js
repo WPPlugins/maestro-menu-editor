@@ -214,11 +214,72 @@
 		}
 	}
 
+	/*
+	 * forceUnfold()'s responsive twin. Below 782px WordPress does not fold the
+	 * menu, it hides it outright: #adminmenuwrap is display:none until #wpwrap
+	 * gets .wp-responsive-open via the toolbar hamburger. Edit mode would
+	 * otherwise decorate items nobody can see, with nothing on screen saying to
+	 * tap the hamburger first.
+	 *
+	 * Opening goes through core's own click.wp-responsive handler rather than by
+	 * setting the class directly, so the toggle's aria-expanded stays truthful
+	 * and focus lands where core puts it.
+	 *
+	 * Only opening is handled here. Keeping it open is buildToolbar()'s job, and
+	 * it does that structurally: the toolbar is attached inside #adminmenuwrap at
+	 * these widths, which satisfies core's outside-click containment test so core
+	 * never closes the menu in the first place. Nothing has to be re-opened,
+	 * nothing has to stop propagation, and the hamburger keeps working.
+	 */
+	function forceResponsiveOpen() {
+		var wrap   = document.getElementById( 'wpwrap' );
+		var toggle = document.getElementById( 'wp-admin-bar-menu-toggle' );
+
+		if ( ! wrap || ! toggle ) { return; }
+
+		// The hamburger only renders in the responsive layout; when it is not
+		// displayed this is a desktop width and forceUnfold() owns the menu.
+		function isResponsive() {
+			return toggle.offsetParent !== null;
+		}
+
+		function openMenu() {
+			if ( ! isResponsive() || wrap.classList.contains( 'wp-responsive-open' ) ) {
+				return;
+			}
+
+			if ( window.jQuery ) {
+				window.jQuery( toggle ).trigger( 'click.wp-responsive' );
+			}
+
+			/*
+			 * Verify rather than assume. Core binds click.wp-responsive from its
+			 * own jQuery ready handler, and this runs from init() on
+			 * DOMContentLoaded — so on a cold load the trigger above can fire
+			 * before that handler exists and do nothing at all. When that
+			 * happens (or jQuery is absent), set the state core would have set,
+			 * accessible state included, so the toggle stays truthful and its
+			 * next real click toggles from the correct position.
+			 */
+			if ( ! wrap.classList.contains( 'wp-responsive-open' ) ) {
+				wrap.classList.add( 'wp-responsive-open' );
+
+				var link = toggle.querySelector( 'a' );
+				if ( link ) {
+					link.setAttribute( 'aria-expanded', 'true' );
+				}
+			}
+		}
+
+		openMenu();
+	}
+
 	/* ---------- build model + wire the DOM --------------------------------- */
 
 	function init() {
 		document.body.classList.add( 'maestro-editing' );
 		forceUnfold();
+		forceResponsiveOpen();
 
 		D.menu.forEach( function ( node ) {
 			model[ node.slug ] = {
@@ -660,7 +721,36 @@
 		right.appendChild( resetAll );
 		bar.appendChild( right );
 
-		document.body.appendChild( bar );
+		/*
+		 * At narrow widths the toolbar lives INSIDE #adminmenuwrap rather than on
+		 * <body>, which is not cosmetic — it is what keeps the menu open.
+		 *
+		 * Core closes the responsive menu on any click outside
+		 * #wp-admin-bar-menu-toggle and #adminmenuwrap (wp-admin/js/common.js).
+		 * A toolbar on <body> is outside both, so every editing control closed
+		 * the menu being edited. Being a descendant of the sidebar satisfies
+		 * core's own containment test instead of fighting it: core never closes
+		 * the menu, so nothing has to re-open it, and the hamburger keeps working
+		 * normally rather than being silently neutralised.
+		 *
+		 * Safe because the toolbar is position:fixed — the DOM parent does not
+		 * move it. Measured identical either way (375x62 at 0,750 on a 375px
+		 * viewport); #adminmenuwrap sets no transform/filter/perspective that
+		 * would make it a containing block, and does not clip.
+		 *
+		 * The tradeoff is deliberate: closing the menu now hides the toolbar with
+		 * it, since it is part of that subtree. That reads correctly — no menu on
+		 * screen means nothing to edit — it reverses on the next tap, and Exit
+		 * stays on the admin bar, which UX-09 already made the single entry/exit.
+		 */
+		var menuWrap = document.getElementById( 'adminmenuwrap' );
+		var hamburger = document.getElementById( 'wp-admin-bar-menu-toggle' );
+
+		if ( menuWrap && hamburger && hamburger.offsetParent !== null ) {
+			menuWrap.appendChild( bar );
+		} else {
+			document.body.appendChild( bar );
+		}
 
 		bindAdminBarExit();
 	}
@@ -676,12 +766,40 @@
 		var toggle = document.querySelector( '#wp-admin-bar-maestro-toggle > .ab-item' );
 		if ( ! toggle ) { return; }
 		toggle.addEventListener( 'click', function ( e ) {
-			if ( ! saveTimer && ! inFlight ) { return; }
+			/*
+			 * Two kinds of unsaved work can be in play on the way out, and they
+			 * are not the same thing.
+			 *
+			 * Maestro's own: a debounced or in-flight menu save, flushed by
+			 * waitForSaveIdle() so the navigation cannot outrun it.
+			 *
+			 * The POST's: edit mode is reachable in the post editor with
+			 * fullscreen off, so the user can enter it and keep typing. Exiting
+			 * then navigates away from unsaved content and raises the browser's
+			 * "Leave site?" prompt — the same defect UX-13 fixed on entry, which
+			 * this half originally missed. maestroPostGuard is present only on
+			 * block-editor screens, so this is feature-detected rather than
+			 * depended on; every classic screen keeps the old path exactly.
+			 */
+			var guard = window.maestroPostGuard;
+			var flushMenu = saveTimer || inFlight;
+			var savePost = !! ( guard && guard.needsSave() );
+
+			if ( ! flushMenu && ! savePost ) { return; }
+
 			e.preventDefault();
 			var href = toggle.href;
-			waitForSaveIdle().then( function () {
-				window.location.href = href;
-			} );
+
+			Promise.resolve()
+				.then( function () {
+					return flushMenu ? waitForSaveIdle() : null;
+				} )
+				.then( function () {
+					return savePost ? guard.save() : null;
+				} )
+				.then( function () {
+					window.location.href = href;
+				} );
 		} );
 	}
 
@@ -2093,10 +2211,111 @@
 
 	/* ---------- go --------------------------------------------------------- */
 
+	/*
+	 * WP71-01 — do not start up where there is no menu to edit.
+	 *
+	 * WordPress 7.1 shows the toolbar persistently in the Post and Site Editors,
+	 * so `?maestro_edit=1` is reachable on screens whose #adminmenu is behind the
+	 * editor's fullscreen chrome. Starting there binds sortables to an invisible
+	 * menu and opens the guided tour — which is aria-modal and traps focus — over
+	 * the block canvas. The CSS hides those surfaces; this keeps them from being
+	 * built in the first place.
+	 *
+	 * Fullscreen is what decides, not the screen. With fullscreen off, the Post
+	 * Editor shows the admin menu and Maestro works normally, and that path
+	 * predates 7.1 — gating on "is this an editor screen" would take it away.
+	 *
+	 * The catch: core adds `is-fullscreen-mode` UNCONDITIONALLY server-side
+	 * ("Default to is-fullscreen-mode to avoid jumps in the UI", edit-form-blocks.php
+	 * and site-editor.php) and only strips it during hydration for users who turned
+	 * fullscreen off. At DOMContentLoaded it is therefore present either way, so
+	 * reading it right then would deny the editor to exactly the users entitled to
+	 * it. On block-editor screens we wait for the class to settle instead.
+	 */
+	/*
+	 * How long to wait for hydration to strip is-fullscreen-mode before giving
+	 * up and staying out.
+	 *
+	 * Measured on 7.1-RC4 against post-new.php, latency from DOMContentLoaded to
+	 * the class being stripped, under CPU throttling:
+	 *
+	 *     none    89ms
+	 *     4x     376ms
+	 *     10x    926ms
+	 *     20x   2303ms
+	 *
+	 * 20x is a plausible low-end device under load, and at 3000ms that left only
+	 * ~700ms of headroom — around 26x would have blown it and silently denied
+	 * the editor to someone entitled to it.
+	 *
+	 * Raising this is close to free, because the ceiling only bounds the
+	 * GIVE-UP path. With fullscreen off we resolve the moment the class is
+	 * stripped, so the ceiling never applies. With fullscreen on we wait it out
+	 * and then decline — and declining paints nothing, which is what would have
+	 * happened anyway. So the only thing a longer wait costs is a MutationObserver
+	 * living slightly longer on a page where Maestro stays out regardless.
+	 */
+	var FULLSCREEN_SETTLE_MS = 10000;
+
+	function menuIsEditable() {
+		return ! document.body.classList.contains( 'is-fullscreen-mode' );
+	}
+
+	/**
+	 * Resolve whether the admin menu is editable, once the answer is knowable.
+	 *
+	 * @param {Function} done Receives true when Maestro should start up.
+	 */
+	function whenFullscreenSettles( done ) {
+		// Ordinary admin screen: nothing defers the answer, so answer now. This
+		// keeps every non-editor screen on exactly the pre-7.1 code path.
+		if ( ! document.body.classList.contains( 'block-editor-page' ) ) {
+			done( true );
+			return;
+		}
+
+		if ( menuIsEditable() ) {
+			done( true );
+			return;
+		}
+
+		var settled = false;
+		var observer;
+		var timer;
+
+		function finish( editable ) {
+			if ( settled ) { return; }
+			settled = true;
+			observer.disconnect();
+			clearTimeout( timer );
+			done( editable );
+		}
+
+		// Hydration strips the class for non-fullscreen users; that is our cue.
+		observer = new MutationObserver( function () {
+			if ( menuIsEditable() ) { finish( true ); }
+		} );
+		observer.observe( document.body, {
+			attributes: true,
+			attributeFilter: [ 'class' ]
+		} );
+
+		// Still fullscreen once hydration has had its chance: stay out. On a very
+		// slow load this can decline a non-fullscreen editor; a reload recovers,
+		// which is a better failure than a focus trap over the canvas.
+		timer = setTimeout( function () { finish( false ); }, FULLSCREEN_SETTLE_MS );
+	}
+
+	function boot() {
+		whenFullscreenSettles( function ( editable ) {
+			if ( editable ) { init(); }
+		} );
+	}
+
 	if ( document.readyState === 'loading' ) {
-		document.addEventListener( 'DOMContentLoaded', init );
+		document.addEventListener( 'DOMContentLoaded', boot );
 	} else {
-		init();
+		boot();
 	}
 
 } )( jQuery );

@@ -3,7 +3,7 @@
  * Plugin Name:       Maestro: The Inline Admin Menu Editor
  * Plugin URI:        https://github.com/dknauss/Maestro/
  * Description:        In-place editing of the WordPress admin menu — rename items, reorder them, swap top-level icons, and hide items per role. Cosmetic only: hiding declutters, it does not lock access.
- * Version:           1.5.2
+ * Version:           1.5.3
  * Requires at least: 6.4
  * Requires PHP:      7.4
  * Author:            Dan Knauss
@@ -20,7 +20,7 @@ namespace Maestro;
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'MAESTRO_VERSION', '1.5.2' );
+define( 'MAESTRO_VERSION', '1.5.3' );
 define( 'MAESTRO_FILE', __FILE__ );
 define( 'MAESTRO_DIR', plugin_dir_path( __FILE__ ) );
 define( 'MAESTRO_URL', plugin_dir_url( __FILE__ ) );
@@ -55,6 +55,50 @@ function capability() {
  */
 function is_edit_mode() {
 	return isset( $_GET['maestro_edit'] ) && current_user_can( capability() ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+}
+
+/**
+ * Is the current screen the Site Editor?
+ *
+ * The Site Editor is the one admin screen where #adminmenu can never be
+ * reached: it is permanently fullscreen and, unlike the Post Editor, offers no
+ * fullscreen control to turn off (verified on 7.1-RC4 — forcing every
+ * fullscreen preference to false leaves it fullscreen). Editing in place is
+ * therefore impossible there, which is why the toggle points elsewhere instead
+ * of being a dead end.
+ *
+ * Unlike fullscreen itself, this IS knowable server-side: it is a screen id,
+ * not a client-side preference.
+ *
+ * @return bool
+ */
+function is_site_editor_screen() {
+	if ( ! function_exists( 'get_current_screen' ) ) {
+		return false;
+	}
+
+	$screen = get_current_screen();
+
+	return $screen instanceof \WP_Screen && 'site-editor' === $screen->id;
+}
+
+/**
+ * Is the current screen a block editor (Post Editor, Site Editor, or any other)?
+ *
+ * Used only to decide whether the entry guard is worth loading. Unlike
+ * fullscreen — which core stamps unconditionally and resolves during hydration —
+ * this is answerable server-side.
+ *
+ * @return bool
+ */
+function is_block_editor_screen() {
+	if ( ! function_exists( 'get_current_screen' ) ) {
+		return false;
+	}
+
+	$screen = get_current_screen();
+
+	return $screen instanceof \WP_Screen && $screen->is_block_editor();
 }
 
 /**
