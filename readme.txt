@@ -4,7 +4,7 @@ Donate link: https://github.com/sponsors/dknauss
 Tags: admin menu, menu editor, hide menu items, rename menu items, menu icons
 Requires at least: 6.4
 Tested up to: 7.1
-Stable tag: 1.5.4
+Stable tag: 1.6.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -29,6 +29,7 @@ Maestro's enhancements are only activated for logged-in users with an Administra
 
 * **Rename** any top-level or submenu item — just click the label.
 * **Reorder** items by dragging (top-level items among themselves, submenu items within their parent), or with the keyboard (`Alt`+`Arrow`).
+* **Group** the menu with separators: move or remove the existing ones, or add a new separator below any top-level item.
 * **Swap icons** on top-level items. The icon picker offers Dashicons and bundled Bootstrap Icons with search. It accepts any of WordPress's four native icon forms (dashicon, "none", base64 image data-URI, or an image URL).
 * **Hide** items from chosen roles — including administrators. Custom roles registered by other plugins ([User Role Editor](https://wordpress.org/plugins/user-role-editor/), [Members](https://wordpress.org/plugins/members/), etc.) appear automatically.
 * **Hide items from specific people**, by name, when a role is the wrong unit — one person on a shared role who doesn't need a particular tool. Search for someone in the visibility popover and add them; a parent's sub-items can be hidden per person too, with the parent left visible. Like every other hide in Maestro, this is cosmetic only: the page still loads by URL for anyone authorized to see it.
@@ -100,6 +101,10 @@ Remember that this is cosmetic, not a permission change, and you can reset any o
 Yes. Any role registered on the site — including custom roles from User Role Editor, Members, and similar plugins — appears automatically in the visibility
 control.
 
+= Can I use it alongside Admin Menu Editor? =
+
+It will run, but the two will fight. Admin Menu Editor rebuilds the menu from its own saved settings, so its order, names, icons, and hidden items can override the changes you make in Maestro, and the reverse. Use one menu editor at a time. While Admin Menu Editor is active, Maestro shows a warning in edit mode.
+
 = Is the editor keyboard accessible? =
 
 Yes. You can select, rename, reorder (`Alt`+`Arrow`), open the icon and visibility controls, and reset items without a mouse. Saves and moves are announced to screen readers.
@@ -149,7 +154,7 @@ Maestro is built to stay out of the way:
 == Known limits / deferred to v2 ==
 
 * **Reparenting** (moving an item between a top-level position and a submenu) is not included. Top-level items reorder among top-level items, and submenu items reorder within their current parent. Reparenting needs hand-splicing of the globals plus `parent_file`/`submenu_file` highlighting fixes — a known minefield, parked deliberately.
-* **Separators** are preserved in place but not yet add/move/delete-able; their generated slugs (`separator1`…) have no stable identity to key against.
+* **Separators** are top-level only; WordPress has no submenu separator. Core also drops a separator that directly follows another one or ends the menu, so one placed there will not show.
 * **Renaming** an item drops any core-appended count badge (e.g., pending comments) from that label, since the badge lives inside the title string.
 * Submenu sort relies on items registering by the late `admin_menu` pass; a plugin that registers submenus on an unusually late hook may not be captured.
 
@@ -163,6 +168,16 @@ menu grey and embedded as data-URIs; see `bin/generate-bootstrap-icons.mjs`.
 If Maestro saves you time or brings you or your clients the joy of a tidy admin menu, you can support its ongoing maintenance through [GitHub Sponsors](https://github.com/sponsors/dknauss).
 
 == Changelog ==
+
+= 1.6.0 =
+* **New: add, move, and remove menu separators.** In edit mode, separators show as dashed rows you can select. Move one with ▲/▼, Alt+Arrow, or drag. Remove it with **Remove separator**. To add one, select a top-level item and choose **Add separator below**. Separators are top-level only, as in WordPress itself.
+* **Fixed: separators disappeared after you reordered the menu.** Saving a top-level order in 1.5.4 or earlier moved every separator to the end of the menu, where WordPress deletes them. They now come back after this update, each closing the group it belongs to. You don't need to do anything.
+* **New: a warning when Admin Menu Editor is active.** Admin Menu Editor rebuilds the menu from its own settings, so the two plugins can override each other's changes. Edit mode now names it in a notice you can dismiss.
+* **Fixed: a new icon did not show on plugins that ship an image icon.** For plugins such as UpdraftPlus, the plugin's own picture stayed on top. For plugins such as Yoast SEO and Smush, the old logo came back the next time you hovered. The new icon now shows straight away and stays. The icon picker also offers every Dashicon (342), not a short list.
+* **Fixed: the editing toolbar covered a widened admin menu.** When another plugin makes the menu wider than WordPress's 160px, the toolbar now starts where the menu ends.
+* **Fixed: submenus did not line up in edit mode.** Edit mode shows every submenu at once. All but the current one sat slightly indented, and on a widened menu each stuck out past the menu's right edge, leaving a jagged edge. They now line up with the menu.
+* **Fixed on multisite: the network admin menu could pick up a site's menu order, and editing there could overwrite that site's settings.** Maestro now stays out of the network admin and user admin screens. It never offers edit mode there and never changes the order of those menus.
+* **Accessibility: focused toolbar buttons stay readable.** Since WordPress 7.1, a focused button in the editing toolbar turned a dark blue that was hard to read on the dark toolbar. It now keeps its normal colour, and the focus ring shows which button has focus.
 
 = 1.5.4 =
 * **Fixed: moving Google Site Kit in the menu did nothing.** Site Kit moves its menu item back under Dashboard on every page load. It did this after Maestro applied your order, so your move never showed. Maestro now applies your saved order last. Items you have not moved keep the order other plugins give them.
@@ -251,6 +266,9 @@ If Maestro saves you time or brings you or your clients the joy of a tidy admin 
 * Editor: click-to-select with a shared panel, debounced single-flight autosave, and folded-mode neutralization.
 
 == Upgrade Notice ==
+
+= 1.6.0 =
+Adds separator editing and brings back separators lost after reordering. Fixes icon previews on image-icon plugins, the toolbar over widened menus, and multisite network admin. Warns when Admin Menu Editor is active. Cosmetic only — no access changed.
 
 = 1.5.4 =
 Fixes Google Site Kit ignoring where you moved it in the menu. Edit Menu no longer appears in the post editor, so 1.5.3's unsaved-post handling there is gone too; use Edit Menu from any other admin screen. Cosmetic only — no access changed. No configuration changes.

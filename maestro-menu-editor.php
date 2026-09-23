@@ -3,7 +3,7 @@
  * Plugin Name:       Maestro: The Inline Admin Menu Editor
  * Plugin URI:        https://github.com/dknauss/Maestro/
  * Description:        In-place editing of the WordPress admin menu — rename items, reorder them, swap top-level icons, and hide items per role. Cosmetic only: hiding declutters, it does not lock access.
- * Version:           1.5.4
+ * Version:           1.6.0
  * Requires at least: 6.4
  * Requires PHP:      7.4
  * Author:            Dan Knauss
@@ -20,7 +20,7 @@ namespace Maestro;
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'MAESTRO_VERSION', '1.5.4' );
+define( 'MAESTRO_VERSION', '1.6.0' );
 define( 'MAESTRO_FILE', __FILE__ );
 define( 'MAESTRO_DIR', plugin_dir_path( __FILE__ ) );
 define( 'MAESTRO_URL', plugin_dir_url( __FILE__ ) );
@@ -35,6 +35,7 @@ require_once MAESTRO_DIR . 'includes/class-replay.php';
 require_once MAESTRO_DIR . 'includes/class-rest.php';
 require_once MAESTRO_DIR . 'includes/class-admin-bar.php';
 require_once MAESTRO_DIR . 'includes/class-assets.php';
+require_once MAESTRO_DIR . 'includes/class-conflict-notice.php';
 
 /**
  * The capability required to edit the menu. Filterable so a role/cap manager
@@ -54,7 +55,30 @@ function capability() {
  * @return bool
  */
 function is_edit_mode() {
-	return isset( $_GET['maestro_edit'] ) && current_user_can( capability() ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+	return isset( $_GET['maestro_edit'] ) && ! is_outside_site_admin() && current_user_can( capability() ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+}
+
+/**
+ * Is this multisite's network admin or user admin rather than a site's own?
+ *
+ * Maestro edits one site's menu, stored in that site's option. Network admin
+ * and the user admin (wp-admin/user/) build different menus: core fires
+ * `network_admin_menu` / `user_admin_menu` there, so replay() never runs, but
+ * `custom_menu_order` / `menu_order` still do. Left ungated, the site's
+ * top-level order leaked onto the network menu without its renames or hides,
+ * and a super admin could open edit mode on it. The editor's full-replace
+ * autosave then posted the network menu's model to rest_url(), which is the
+ * main site, overwriting that site's config.
+ *
+ * Both checks read the current screen once it is set. Before that, which
+ * includes `menu_order`, they fall back to the WP_NETWORK_ADMIN /
+ * WP_USER_ADMIN constants that those screens' entry files define. On the
+ * front end and in REST requests neither is set, so this is false.
+ *
+ * @return bool
+ */
+function is_outside_site_admin() {
+	return is_network_admin() || is_user_admin();
 }
 
 /**
@@ -142,6 +166,7 @@ function boot() {
 
 	new Rest( $config );
 	new Admin_Bar();
+	new Conflict_Notice();
 	new Assets( $config, $replay );
 }
 add_action( 'plugins_loaded', __NAMESPACE__ . '\\boot' );

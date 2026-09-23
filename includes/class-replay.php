@@ -45,6 +45,14 @@ class Replay {
 	);
 
 	/**
+	 * Every separator slug in $menu at the end of replay(), before core's
+	 * adjacent/trailing-separator trim. See get_known_separators().
+	 *
+	 * @var string[]
+	 */
+	private $known_separators = array();
+
+	/**
 	 * Store config and register admin_menu / menu_order hooks.
 	 *
 	 * @param Config $config Shared config instance.
@@ -81,6 +89,10 @@ class Replay {
 		}
 
 		$cfg = $this->config->get();
+		if ( ! empty( $cfg ) ) {
+			$this->apply_separators( $cfg );
+		}
+		$this->known_separators = $this->get_separators();
 		if ( empty( $cfg ) ) {
 			return;
 		}
@@ -440,6 +452,10 @@ class Replay {
 	 * @return bool
 	 */
 	public function has_top_order( $enabled = false ) {
+		if ( is_outside_site_admin() ) {
+			return $enabled;
+		}
+
 		$cfg = $this->config->get();
 		return ! empty( $cfg['top_order'] ) ? true : $enabled;
 	}
@@ -453,9 +469,111 @@ class Replay {
 	 * @return array
 	 */
 	public function reorder_top( $menu_order ) {
+		// The stored order is this site's; network and user admin menus are not.
+		if ( is_outside_site_admin() ) {
+			return $menu_order;
+		}
+
 		$cfg     = $this->config->get();
 		$desired = isset( $cfg['top_order'] ) ? $cfg['top_order'] : array();
-		return Ordering::top( $desired, (array) $menu_order );
+
+		return Ordering::top( $desired, (array) $menu_order, $this->get_separators() );
+	}
+
+	/**
+	 * Separator slugs in rendered order, for the editor.
+	 *
+	 * Core prints a separator <li> with no id, so the editor pairs these with
+	 * the rendered li.wp-menu-separator elements by position. That pairing is
+	 * exact because this runs at enqueue time, after core has sorted and
+	 * trimmed $menu, and the sidebar is printed from that same array.
+	 *
+	 * @return string[]
+	 */
+	public function get_separators() {
+		global $menu;
+
+		$slugs = array();
+		foreach ( (array) $menu as $row ) {
+			if ( self::is_separator_row( $row ) ) {
+				$slugs[] = (string) $row[2];
+			}
+		}
+		return $slugs;
+	}
+
+	/**
+	 * Every separator the menu was built with, including any core later trims
+	 * as adjacent or trailing. A trimmed one is not rendered, so without this
+	 * the editor could not tell that a stored slug is a separator, and the next
+	 * full-replace save would drop its position (and, for one Maestro added,
+	 * the separator itself).
+	 *
+	 * @return string[]
+	 */
+	public function get_known_separators() {
+		return $this->known_separators;
+	}
+
+	/**
+	 * Add the separator rows Maestro owns and drop the ones the user removed.
+	 * Positions come from top_order, applied later on `menu_order`.
+	 *
+	 * Both lists are re-checked here rather than trusted from storage: a row
+	 * is only minted for an id in Maestro's namespace that is not already in
+	 * the menu, and a row is only dropped when it really is a separator, so no
+	 * stored value can duplicate or hide a menu item.
+	 *
+	 * @param array $cfg Stored config.
+	 */
+	private function apply_separators( array $cfg ) {
+		global $menu;
+
+		if ( ! is_array( $menu ) ) {
+			return;
+		}
+
+		$present = array();
+		foreach ( $menu as $row ) {
+			if ( is_array( $row ) && isset( $row[2] ) ) {
+				$present[ (string) $row[2] ] = true;
+			}
+		}
+
+		$added = isset( $cfg['separators'] ) ? (array) $cfg['separators'] : array();
+		foreach ( $added as $id ) {
+			if ( ! Config::is_separator_id( $id ) || isset( $present[ $id ] ) ) {
+				continue;
+			}
+			$menu[]         = array( '', 'read', $id, '', 'wp-menu-separator' ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Intentional: adding a row via admin_menu is the documented WP API for menu customization.
+			$present[ $id ] = true;
+		}
+
+		$removed = isset( $cfg['removed_separators'] ) ? array_flip( array_filter( (array) $cfg['removed_separators'], 'is_string' ) ) : array();
+		if ( $removed ) {
+			foreach ( $menu as $pos => $row ) {
+				// Same S-1 guard as every other drop: a row the user cannot
+				// access stays, so core still records it in $_wp_menu_nopriv.
+				if ( self::is_separator_row( $row ) && isset( $removed[ $row[2] ] ) && current_user_can( $row[1] ) ) {
+					unset( $menu[ $pos ] );
+				}
+			}
+		}
+	}
+
+	/**
+	 * Is this $menu row a separator? Core, and every plugin surveyed, marks one
+	 * with the `wp-menu-separator` class at index 4; the slug varies
+	 * (separator1, separator-woocommerce, llms-separator, ...).
+	 *
+	 * @param mixed $row A $menu row.
+	 * @return bool
+	 */
+	private static function is_separator_row( $row ) {
+		return is_array( $row )
+			&& ! empty( $row[2] )
+			&& isset( $row[4] )
+			&& false !== strpos( (string) $row[4], 'wp-menu-separator' );
 	}
 
 	/**
