@@ -53,6 +53,17 @@ class Replay {
 	private $known_separators = array();
 
 	/**
+	 * The current user's hiding-profile IDs, memoized per user ID (Phase 27).
+	 *
+	 * Built on first use only, i.e. only once some item actually carries a
+	 * profile axis, so a site without profiles never pays for it. Keyed by user
+	 * ID so a mid-request wp_set_current_user() cannot read someone else's set.
+	 *
+	 * @var array<int, string[]>
+	 */
+	private $profile_ids_by_user = array();
+
+	/**
 	 * Store config and register admin_menu / menu_order hooks.
 	 *
 	 * @param Config $config Shared config instance.
@@ -236,6 +247,8 @@ class Replay {
 				// so it inherits the Axis-1 and Axis-2 guards above for free, and
 				// an ambiguous parent cascades nothing on either axis.
 				$parent_child_hidden_users = ( null !== $parent_ovr && ! empty( $parent_ovr['child_hidden_users'] ) ) ? $parent_ovr['child_hidden_users'] : array();
+				// Phase 27: and so does the profile child axis.
+				$parent_child_hidden_profiles = ( null !== $parent_ovr && ! empty( $parent_ovr['child_hidden_profiles'] ) ) ? $parent_ovr['child_hidden_profiles'] : array();
 
 				// Axis-2 collision guard for this parent's children: pre-scan before mutating.
 				$sub_rendered_matches  = array(); // bare normalized_key => first rendered slug matched.
@@ -367,11 +380,15 @@ class Replay {
 					// point, regardless of which axis matched.
 					$child_own_users = ( null !== $ovr && ! empty( $ovr['hidden_users'] ) ) ? $ovr['hidden_users'] : array();
 					$effective_users = Cascade::effective_hidden_users( $child_own_users, $parent_child_hidden_users );
-					if ( ( $effective_roles || $effective_users )
+					// Phase 27: the profile axis, the same way again.
+					$child_own_profiles = ( null !== $ovr && ! empty( $ovr['hidden_profiles'] ) ) ? $ovr['hidden_profiles'] : array();
+					$effective_profiles = Cascade::effective_hidden_profiles( $child_own_profiles, $parent_child_hidden_profiles );
+					if ( ( $effective_roles || $effective_users || $effective_profiles )
 						&& $this->is_hidden_for_current_user(
 							array(
-								'hidden_roles' => $effective_roles,
-								'hidden_users' => $effective_users,
+								'hidden_roles'    => $effective_roles,
+								'hidden_users'    => $effective_users,
+								'hidden_profiles' => $effective_profiles,
 							)
 						) ) {
 						unset( $submenu[ $parent ][ $pos ] ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Intentional: unsetting $submenu entries via admin_menu hook is the documented WP API for hiding menu items.
@@ -577,12 +594,13 @@ class Replay {
 	}
 
 	/**
-	 * Does the current user fall into a role OR a user this item is hidden from?
+	 * Does the current user fall into a role, a user OR a hiding profile this
+	 * item is hidden from?
 	 *
 	 * The single hide-resolution seam (feasibility note §2): one drop path, one
 	 * audit point. Deliberately structured as independent OR'd terms rather than
-	 * one fused condition, so ROLE-02's deferred `hidden_profiles` axis lands as a
-	 * third term rather than a rewrite.
+	 * one fused condition, which is why Phase 27's `hidden_profiles` axis landed
+	 * as a third term rather than a rewrite.
 	 *
 	 * PURELY COSMETIC: this decides only what a user SEES. It never calls
 	 * current_user_can() and never consults a capability — it matches stored
@@ -594,13 +612,22 @@ class Replay {
 	 * @return bool
 	 */
 	private function is_hidden_for_current_user( array $ovr ) {
-		$hidden_roles = empty( $ovr['hidden_roles'] ) ? array() : (array) $ovr['hidden_roles'];
-		$hidden_users = empty( $ovr['hidden_users'] ) ? array() : (array) $ovr['hidden_users'];
+		$hidden_roles    = empty( $ovr['hidden_roles'] ) ? array() : (array) $ovr['hidden_roles'];
+		$hidden_users    = empty( $ovr['hidden_users'] ) ? array() : (array) $ovr['hidden_users'];
+		$hidden_profiles = empty( $ovr['hidden_profiles'] ) ? array() : (array) $ovr['hidden_profiles'];
 
 		// No rule of any kind — the path every pre-ROLE-02 config takes. Costs
 		// nothing, and in particular never resolves the current user.
-		if ( ! $hidden_roles && ! $hidden_users ) {
+		if ( ! $hidden_roles && ! $hidden_users && ! $hidden_profiles ) {
 			return false;
+		}
+
+		// Role preview (Phase 30): answer for the previewed role, on the role
+		// axis only. Person and profile rules name people, and the viewer's own
+		// would not tell them what the role sees, so they are not applied.
+		$preview = Preview::role();
+		if ( null !== $preview ) {
+			return $hidden_roles && in_array( $preview, $hidden_roles, true );
 		}
 
 		$user = wp_get_current_user();
@@ -631,11 +658,54 @@ class Replay {
 			return true;
 		}
 
-		// Term 3 — hidden_profiles (cloned-role half of ROLE-02) slots in here,
-		// resolving profile membership live. Deferred; see
-		// `.planning/todos/pending/2026-08-02-cloned-role-hiding-profiles.md`.
+		// Term 3 — hiding profiles (Phase 27, the cloned-role half of ROLE-02).
+		//
+		// Unlike Terms 1 and 2, the item's list does not name a property of the
+		// user: it names profiles, so membership has to be looked up. That is the
+		// ONLY thing read from the profiles map here (see current_profile_ids());
+		// which items a profile hides comes from the compiled item axis, through
+		// the same resolver as the other two axes. Membership is read live each
+		// request, so removing someone from a profile, or deleting the profile,
+		// takes effect without a re-save.
+		//
+		// Suspended in edit mode, with the same multisite super-admin exemption,
+		// for the same reason as Term 2: a profile can contain the admin who is
+		// editing, and hiding the row from them strands the rule.
+		if ( $hidden_profiles && ! is_edit_mode() && ! $this->is_exempt_from_user_axis( $user )
+			&& array_intersect( $hidden_profiles, $this->current_profile_ids( $user ) ) ) {
+			return true;
+		}
 
 		return false;
+	}
+
+	/**
+	 * The IDs of every hiding profile the given user currently belongs to.
+	 * (Phase 27)
+	 *
+	 * Read from the stored profiles map's member lists, once per user per
+	 * request. A member ID whose account has been deleted simply never matches,
+	 * and a deleted profile is simply absent, which is what makes stale
+	 * references on an item self-heal without a save.
+	 *
+	 * @param \WP_User $user Current user.
+	 * @return string[]
+	 */
+	private function current_profile_ids( $user ) {
+		$uid = (int) $user->ID;
+		if ( isset( $this->profile_ids_by_user[ $uid ] ) ) {
+			return $this->profile_ids_by_user[ $uid ];
+		}
+
+		$ids = array();
+		foreach ( $this->stored_profiles() as $id => $profile ) {
+			if ( ! empty( $profile['users'] ) && in_array( $uid, array_map( 'intval', (array) $profile['users'] ), true ) ) {
+				$ids[] = (string) $id;
+			}
+		}
+
+		$this->profile_ids_by_user[ $uid ] = $ids;
+		return $ids;
 	}
 
 	/**
@@ -896,23 +966,27 @@ class Replay {
 			$slug = $row[2];
 
 			$node = array(
-				'slug'             => $slug,
-				'liId'             => $this->li_id( $row ),
-				'title'            => isset( $row[0] ) ? wp_strip_all_tags( $row[0] ) : '',
-				'icon'             => isset( $row[6] ) ? $row[6] : '',
-				'hiddenRoles'      => $this->resolved_override_list( 'hidden_roles', $slug, $norm_items, $norm_skip, $base ),
+				'slug'                => $slug,
+				'liId'                => $this->li_id( $row ),
+				'title'               => isset( $row[0] ) ? wp_strip_all_tags( $row[0] ) : '',
+				'icon'                => isset( $row[6] ) ? $row[6] : '',
+				'hiddenRoles'         => $this->resolved_override_list( 'hidden_roles', $slug, $norm_items, $norm_skip, $base ),
 				// COMPAT-10 (REVISED): parent-only child_hidden_roles, resolved via
 				// the SAME normalized bare-key lookup as hiddenRoles above, so the
 				// editor popover reflects exactly what replay() will apply.
 				// Independent of hiddenRoles above (whether the PARENT is hidden).
-				'childHiddenRoles' => $this->resolved_child_override_list( 'child_hidden_roles', $slug, $norm_items, $norm_skip, $base ),
+				'childHiddenRoles'    => $this->resolved_child_override_list( 'child_hidden_roles', $slug, $norm_items, $norm_skip, $base ),
 				// ROLE-02: the per-user axes, resolved through the SAME shared
 				// resolvers — so the popover can never show a target replay would
 				// not honour. Emitted as raw ID lists here and decorated with
 				// display names in ONE batched pass below.
-				'hiddenUsers'      => $this->resolved_override_list( 'hidden_users', $slug, $norm_items, $norm_skip, $base ),
-				'childHiddenUsers' => $this->resolved_child_override_list( 'child_hidden_users', $slug, $norm_items, $norm_skip, $base ),
-				'submenu'          => array(),
+				'hiddenUsers'         => $this->resolved_override_list( 'hidden_users', $slug, $norm_items, $norm_skip, $base ),
+				'childHiddenUsers'    => $this->resolved_child_override_list( 'child_hidden_users', $slug, $norm_items, $norm_skip, $base ),
+				// Phase 27: the profile axes, through the same resolvers again.
+				// Filtered to live profiles in decorate_user_axes() below.
+				'hiddenProfiles'      => $this->resolved_override_list( 'hidden_profiles', $slug, $norm_items, $norm_skip, $base ),
+				'childHiddenProfiles' => $this->resolved_child_override_list( 'child_hidden_profiles', $slug, $norm_items, $norm_skip, $base ),
+				'submenu'             => array(),
 			);
 
 			if ( ! empty( $submenu[ $slug ] ) ) {
@@ -932,11 +1006,12 @@ class Replay {
 						: '';
 
 					$node['submenu'][] = array(
-						'slug'         => $sub[2],
-						'qualifiedKey' => $qualified_key,
-						'title'        => isset( $sub[0] ) ? wp_strip_all_tags( $sub[0] ) : '',
-						'hiddenRoles'  => $this->resolved_override_list( 'hidden_roles', $sub[2], $norm_items, $norm_skip, $base, $slug, $top_rendered_keys ),
-						'hiddenUsers'  => $this->resolved_override_list( 'hidden_users', $sub[2], $norm_items, $norm_skip, $base, $slug, $top_rendered_keys ),
+						'slug'           => $sub[2],
+						'qualifiedKey'   => $qualified_key,
+						'title'          => isset( $sub[0] ) ? wp_strip_all_tags( $sub[0] ) : '',
+						'hiddenRoles'    => $this->resolved_override_list( 'hidden_roles', $sub[2], $norm_items, $norm_skip, $base, $slug, $top_rendered_keys ),
+						'hiddenUsers'    => $this->resolved_override_list( 'hidden_users', $sub[2], $norm_items, $norm_skip, $base, $slug, $top_rendered_keys ),
+						'hiddenProfiles' => $this->resolved_override_list( 'hidden_profiles', $sub[2], $norm_items, $norm_skip, $base, $slug, $top_rendered_keys ),
 					);
 				}
 			}
@@ -976,14 +1051,31 @@ class Replay {
 		// users that core would not enumerate for them. They also cannot see the
 		// person groups in the editor, so there is nothing to render anyway.
 		if ( ! current_user_can( 'list_users' ) ) {
+			// Phase 27: profiles name people too, so the profile axes are
+			// withheld on exactly the same terms.
 			foreach ( $model as $i => $node ) {
-				$model[ $i ]['hiddenUsers']      = array();
-				$model[ $i ]['childHiddenUsers'] = array();
+				$model[ $i ]['hiddenUsers']         = array();
+				$model[ $i ]['childHiddenUsers']    = array();
+				$model[ $i ]['hiddenProfiles']      = array();
+				$model[ $i ]['childHiddenProfiles'] = array();
 				foreach ( $node['submenu'] as $j => $child ) {
-					$model[ $i ]['submenu'][ $j ]['hiddenUsers'] = array();
+					$model[ $i ]['submenu'][ $j ]['hiddenUsers']    = array();
+					$model[ $i ]['submenu'][ $j ]['hiddenProfiles'] = array();
 				}
 			}
 			return $model;
+		}
+
+		// Phase 27: a reference to a profile that no longer exists is dropped
+		// from the display, as a deleted user's ID is below. Replay already
+		// ignores it; showing it would offer a checkbox for nothing.
+		$live = array_flip( array_keys( $this->stored_profiles() ) );
+		foreach ( $model as $i => $node ) {
+			$model[ $i ]['hiddenProfiles']      = self::live_profile_ids( $node['hiddenProfiles'], $live );
+			$model[ $i ]['childHiddenProfiles'] = self::live_profile_ids( $node['childHiddenProfiles'], $live );
+			foreach ( $node['submenu'] as $j => $child ) {
+				$model[ $i ]['submenu'][ $j ]['hiddenProfiles'] = self::live_profile_ids( $child['hiddenProfiles'], $live );
+			}
 		}
 
 		$ids = array();
@@ -1018,6 +1110,90 @@ class Replay {
 		}
 
 		return $model;
+	}
+
+	/**
+	 * Keep only the profile IDs that still exist. (Phase 27)
+	 *
+	 * @param array             $ids  Profile IDs from an item axis.
+	 * @param array<string,int> $live Existing profile IDs, as keys.
+	 * @return string[]
+	 */
+	private static function live_profile_ids( array $ids, array $live ) {
+		$out = array();
+		foreach ( $ids as $id ) {
+			if ( isset( $live[ (string) $id ] ) ) {
+				$out[] = (string) $id;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * The stored profiles map, or an empty array. (Phase 27)
+	 *
+	 * @return array
+	 */
+	private function stored_profiles() {
+		$cfg = $this->config->get();
+		return ( ! empty( $cfg['profiles'] ) && is_array( $cfg['profiles'] ) ) ? $cfg['profiles'] : array();
+	}
+
+	/**
+	 * The profile registry for the editor: one entry per profile, in stored
+	 * order, with each member as an id/name pair. (Phase 27)
+	 *
+	 * Member names come from ONE query across every profile, for the same reason
+	 * decorate_user_axes() batches: the Profiles dialog needs every label the
+	 * moment it opens. A member whose account is gone is dropped from the
+	 * display, and drops out of storage on the next save (Config intersects
+	 * members against live users).
+	 *
+	 * Empty for a viewer without `list_users`, who cannot author profiles and
+	 * never sees the profile groups: withheld here rather than only hidden in
+	 * the UI.
+	 *
+	 * @return array<int, array{id: string, name: string, users: array}>
+	 */
+	public function get_editor_profiles() {
+		if ( ! current_user_can( 'list_users' ) ) {
+			return array();
+		}
+
+		$profiles = $this->stored_profiles();
+		if ( ! $profiles ) {
+			return array();
+		}
+
+		$ids = array();
+		foreach ( $profiles as $profile ) {
+			if ( ! empty( $profile['users'] ) ) {
+				$ids = array_merge( $ids, array_map( 'intval', (array) $profile['users'] ) );
+			}
+		}
+		$ids = array_values( array_unique( $ids ) );
+
+		$names = array();
+		if ( $ids ) {
+			foreach ( get_users(
+				array(
+					'include' => $ids,
+					'fields'  => array( 'ID', 'display_name' ),
+				)
+			) as $user ) {
+				$names[ (int) $user->ID ] = $user->display_name;
+			}
+		}
+
+		$out = array();
+		foreach ( $profiles as $id => $profile ) {
+			$out[] = array(
+				'id'    => (string) $id,
+				'name'  => isset( $profile['name'] ) ? (string) $profile['name'] : '',
+				'users' => $this->pair_users( ! empty( $profile['users'] ) ? (array) $profile['users'] : array(), $names ),
+			);
+		}
+		return $out;
 	}
 
 	/**

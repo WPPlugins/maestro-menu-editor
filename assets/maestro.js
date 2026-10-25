@@ -10,9 +10,9 @@
  * commit, icon pick, visibility toggle, per-item reset) schedules a debounced
  * full-config POST.
  *
- * The menu is forced to a stable expanded state while editing: body.folded
- * and body.auto-fold are stripped on init and re-stripped if common.js puts
- * them back. The collapse button is neutralised. This is what makes editing
+ * The menu is forced to a stable expanded state while editing: body.folded,
+ * and body.auto-fold from 783px up (where it folds the menu), are stripped on
+ * init and re-stripped if common.js puts them back. The collapse button is neutralised. This is what makes editing
  * work in folded mode without the previous CSS layout fights.
  *
  * jQuery is used only for the sortable drag layer.
@@ -34,10 +34,12 @@
 	var selectedKey = null;
 	var panel = {};        // references into the shared panel
 	var statusEl = null;   // status indicator span
+	var statusDismiss = null; // × that hides a stuck save error (the error itself stays)
 	var saveTimer = null;
 	var saveInFlight = false;  // a full-replace POST is currently running
 	var savePending = false;   // another change arrived mid-flight; save again on land
 	var inFlight = null;       // promise that settles when the whole save chain is done
+	var lastSaveOk = true;     // outcome of the last settled save (role preview waits on it)
 	var savedClearTimer = null; // reverts the transient "Saved" tile back to idle
 	var groupIdSeq = 0;    // monotonic counter for unique role-group heading ids
 	// Core/plugin separators the user removed. A removed row is not rendered,
@@ -46,6 +48,27 @@
 	// Separators Maestro added that the user removed this session. Recorded so
 	// the save does not carry them forward as merely unrendered.
 	var droppedSeparators = [];
+	// Phase 28: the one menu-wide setting so far. null means "use WordPress's
+	// default"; the sparse contract never stores the default itself.
+	var widthBounds = D.menuWidth || { min: 160, max: 320, default: 160, value: null };
+	var menuWidth = widthBounds.value || null;
+	var widthPreviewEl = null;  // <style> holding the live preview rule
+	var widthControls = null;   // the open Settings dialog's inputs, if any
+	var widthHandle = null;     // the drag handle at the menu edge
+	// Phase 27: hiding profiles, as { id, name, users: [{ id, name }] }. Empty
+	// for a viewer without `list_users`, who never sees or saves them. WHICH
+	// items a profile hides lives on the model (hiddenProfiles and
+	// childHiddenProfiles), exactly as hiddenRoles does; buildConfig() folds
+	// it back into the map.
+	var profiles = ( D.profiles || [] ).map( function ( p ) {
+		return { id: p.id, name: p.name, users: ( p.users || [] ).slice() };
+	} );
+	// Highest p_<n> handed out or loaded, so a deleted ID is never reused.
+	var profileIdFloor = window.maestroLogic.profileIdFloor( profiles );
+	// Stored hides of items not on screen, per profile (Assets::profile_carry()),
+	// as this session's own copy: a delete drops its entry.
+	var profileCarry = window.maestroLogic.dropProfileCarry( D.profileCarry, '' );
+	var profilesBtn = null;     // the toolbar button that opens the dialog
 
 	/* ---------- helpers ---------------------------------------------------- */
 
@@ -58,11 +81,33 @@
 	function el( tag, cls, text ) {
 		var n = document.createElement( tag );
 		if ( cls ) { n.className = cls; }
-		if ( text != null ) { n.textContent = text; }
+		if ( text != null ) { setText( n, text ); }
 		return n;
 	}
+	/*
+	 * Set visible text with its own base direction. In an RTL admin any string
+	 * without a translation arrives in English, and inheriting the page's RTL
+	 * direction moves its punctuation and reorders "Step 1 of 5" around the
+	 * digits. dir="auto" takes the direction from the text itself: English
+	 * reads left to right, a translation (or an Arabic menu title) right to left,
+	 * and an LTR admin sees no change.
+	 */
+	function setText( n, text ) {
+		n.textContent = text;
+		n.dir = 'auto';
+	}
+	function removePopover( pop ) {
+		if ( pop.maestroAnchor ) { pop.maestroAnchor.setAttribute( 'aria-expanded', 'false' ); }
+		if ( pop.maestroCleanup ) { pop.maestroCleanup(); }
+		pop.remove();
+	}
 	function closePopovers() {
-		document.querySelectorAll( '.maestro-popover' ).forEach( function ( p ) { p.remove(); } );
+		document.querySelectorAll( '.maestro-popover' ).forEach( removePopover );
+	}
+	// The row marker means "this row has a hide rule of its own", on any axis.
+	function refreshHiddenMarker( key ) {
+		var li = liForKey( key );
+		if ( li ) { li.classList.toggle( 'maestro-has-hidden', window.maestroLogic.hasOwnHide( model[ key ] ) ); }
 	}
 	function speak( message, politeness ) {
 		if ( window.wp && window.wp.a11y && typeof window.wp.a11y.speak === 'function' ) {
@@ -180,7 +225,7 @@
 			}
 			if ( labelTarget && ! labelTarget.querySelector( '.maestro-modified-sr' ) ) {
 				var srText = el( 'span', 'screen-reader-text maestro-modified-sr' );
-				srText.textContent = I.modified;
+				setText( srText, I.modified );
 				labelTarget.appendChild( srText );
 			}
 		} else {
@@ -197,19 +242,45 @@
 
 	/* ---------- folded-mode override -------------------------------------- */
 
-	// The menu must edit in its expanded form. Strip folded/auto-fold on init,
-	// re-strip if common.js writes them back, and neutralise the collapse
-	// control for the duration of the session.
+	// The menu must edit in its expanded form. Strip folded on init, and
+	// auto-fold where it would fold the menu; re-strip if common.js writes them
+	// back, and neutralise the collapse control for the duration of the session.
+	//
+	// auto-fold only folds the menu to icons from 783px up. At 782px and below,
+	// core's responsive code adds it and lays the open menu out under it: below
+	// the admin bar, with touch-sized rows. Stripping it there put the first row
+	// under the admin bar, so below 783px it stays. Core adds it there in
+	// responsive.activate() regardless of user settings, but only when that mode
+	// first activates, so after an edit session stripped it at a wide width,
+	// narrowing again has to put it back here.
 	function forceUnfold() {
 		var body = document.body;
-		body.classList.remove( 'folded', 'auto-fold' );
+		var wide = window.matchMedia( '(min-width: 783px)' );
+
+		function unfold() {
+			body.classList.remove( 'folded' );
+			if ( wide.matches ) {
+				body.classList.remove( 'auto-fold' );
+			} else if ( ! body.classList.contains( 'auto-fold' ) ) {
+				body.classList.add( 'auto-fold' );
+			}
+		}
+		unfold();
 
 		var mo = new MutationObserver( function () {
-			if ( body.classList.contains( 'folded' ) || body.classList.contains( 'auto-fold' ) ) {
-				body.classList.remove( 'folded', 'auto-fold' );
+			if ( body.classList.contains( 'folded' ) || ( wide.matches && body.classList.contains( 'auto-fold' ) ) ) {
+				unfold();
 			}
 		} );
 		mo.observe( body, { attributes: true, attributeFilter: [ 'class' ] } );
+
+		// Crossing into the wide range with auto-fold already set changes no
+		// class, so the observer would not see it.
+		if ( wide.addEventListener ) {
+			wide.addEventListener( 'change', unfold );
+		} else if ( wide.addListener ) {
+			wide.addListener( unfold );
+		}
 
 		var collapse = document.getElementById( 'collapse-menu' );
 		if ( collapse ) {
@@ -307,6 +378,10 @@
 			if ( width > 0 ) {
 				document.body.style.setProperty( '--maestro-menu-width', width + 'px' );
 			}
+			// Another plugin can resize the menu while the editor is open (Keel's
+			// width slider previews live). Re-read who owns the width so the
+			// handle and an open Menu settings dialog stop showing a stale one.
+			syncWidthControls();
 		}
 
 		apply();
@@ -340,6 +415,10 @@
 				// ids) so a chip can render its label without a lookup.
 				hiddenUsers: ( node.hiddenUsers || [] ).slice(),
 				childHiddenUsers: ( node.childHiddenUsers || [] ).slice(),
+				// Phase 27: profile IDs, already filtered to live profiles and
+				// withheld from a viewer without `list_users` by the model.
+				hiddenProfiles: ( node.hiddenProfiles || [] ).slice(),
+				childHiddenProfiles: ( node.childHiddenProfiles || [] ).slice(),
 				hasChildren: node.submenu.length > 0
 			};
 
@@ -347,12 +426,13 @@
 			if ( ! li ) { return; }
 			li.dataset.maestroSlug = node.slug;
 			li.classList.add( 'maestro-item' );
-			// Seeded from BOTH own-hide axes, matching what the popover's setSet
+			// Seeded from EVERY own-hide axis, matching what the popover's setSet
 			// toggles it to. Seeding from roles alone meant a saved person-hide
 			// looked like an ordinary row after every reload, until someone
 			// happened to open its popover — the marker disagreeing with the
-			// rule it exists to advertise.
-			if ( node.hiddenRoles.length || node.hiddenUsers.length ) { li.classList.add( 'maestro-has-hidden' ); }
+			// rule it exists to advertise. One tested predicate, so a new axis
+			// cannot be missed here again.
+			if ( window.maestroLogic.hasOwnHide( model[ node.slug ] ) ) { li.classList.add( 'maestro-has-hidden' ); }
 
 			// Submenu children: each gets its OWN model entry keyed by its
 			// qualified `parent>child` identity (from get_menu_model(),
@@ -375,6 +455,7 @@
 					icon: '',
 					hiddenRoles: child.hiddenRoles.slice(),
 					hiddenUsers: ( child.hiddenUsers || [] ).slice(),
+					hiddenProfiles: ( child.hiddenProfiles || [] ).slice(),
 					isSub: true,
 					parent: node.slug
 				};
@@ -385,12 +466,13 @@
 				sli.dataset.maestroSlug = child.slug; // bare: sub_order + legacy consumers
 				sli.dataset.maestroKey  = key;         // qualified: model identity / selection
 				sli.classList.add( 'maestro-subitem' );
-				if ( child.hiddenRoles.length || ( child.hiddenUsers || [] ).length ) { sli.classList.add( 'maestro-has-hidden' ); }
+				if ( window.maestroLogic.hasOwnHide( model[ key ] ) ) { sli.classList.add( 'maestro-has-hidden' ); }
 			} );
 		} );
 
 		bindSeparators();
 		buildToolbar();
+		bindWidthHandle();
 		bindMenuSelection();
 		initSortables();
 		// First-run guided tour — after the toolbar/panel and selection wiring
@@ -437,6 +519,8 @@
 			childHiddenRoles: [],
 			hiddenUsers: [],
 			childHiddenUsers: [],
+			hiddenProfiles: [],
+			childHiddenProfiles: [],
 			isSub: false,
 			hasChildren: false,
 			isSeparator: true
@@ -529,7 +613,10 @@
 
 			var li = e.target.closest( 'li.maestro-item, li.maestro-subitem' );
 			if ( ! li ) { return; }
-			selectItem( li, { focusPanel: true } );
+			// Touch selection exposes controls without opening the software
+			// keyboard. Keyboard activation still enters the rename field.
+			var touch = e.detail !== 0 && ( isPhoneViewport() || touchPointer() );
+			selectItem( li, { focusPanel: ! touch, focusRow: touch } );
 		}, true );
 
 		menu.addEventListener( 'keydown', function ( e ) {
@@ -677,6 +764,9 @@
 			: li.dataset.maestroSlug;
 		if ( ! key || ! model[ key ] ) { return; }
 		opts = opts || {};
+		// A tap does not always move focus before click (iOS never focuses
+		// links), so commit a pending rename while the old item is selected.
+		if ( panel.rename && document.activeElement === panel.rename ) { panel.rename.blur(); }
 
 		document.querySelectorAll( '.maestro-selected' ).forEach( function ( n ) {
 			n.classList.remove( 'maestro-selected' );
@@ -696,6 +786,9 @@
 			} catch ( err ) {
 				focusTarget.focus();
 			}
+		} else if ( opts.focusRow ) {
+			var rowLink = li.querySelector( 'a' );
+			if ( rowLink ) { rowLink.focus( { preventScroll: true } ); }
 		}
 	}
 
@@ -734,17 +827,40 @@
 
 	function buildToolbar() {
 		var bar = el( 'div', 'maestro-toolbar' );
+		// Read core's active menu colours after the user's colour scheme loads.
+		var current = document.querySelector( '#adminmenu li.current > a, #adminmenu li.wp-has-current-submenu > a' );
+		if ( current ) {
+			var scheme = window.getComputedStyle( current );
+			bar.style.setProperty( '--maestro-menu-accent', scheme.backgroundColor );
+		}
 
 		// Transient save-status — aria-live, empty at idle so no announcement fires.
-		// Icon-only: the per-state ::before dashicon (spinner/check/warning) is the
-		// visible cue; the word ("Saving…"/"Saved"/…) lives in a screen-reader-only
-		// child so assistive tech still announces it via the live region.
+		// Floats above the toolbar: visible state text and a shape cue, announced
+		// through the live region without reserving an empty toolbar column.
 		statusEl = el( 'span', 'maestro-status maestro-status-idle' );
 		statusEl.setAttribute( 'role', 'status' );
 		statusEl.setAttribute( 'aria-live', 'polite' );
 		statusEl.setAttribute( 'aria-atomic', 'true' );
-		statusEl.appendChild( el( 'span', 'maestro-status-text screen-reader-text' ) );
+		statusEl.appendChild( el( 'span', 'maestro-status-text' ) );
 		bar.appendChild( statusEl );
+
+		// A failed save stays up until a later save succeeds, so it can cover
+		// the page corner for a long time. The × hides the bubble only: the
+		// error state and lastSaveOk stand, so Preview still refuses, and the
+		// next setStatus() (another edit, or another failure) shows it again.
+		// A sibling, not a child, so the live region never announces it.
+		statusDismiss = el( 'button', 'button-link maestro-status-dismiss', '\u00d7' );
+		statusDismiss.type = 'button';
+		statusDismiss.hidden = true;
+		statusDismiss.setAttribute( 'aria-label', I.dismissSaveError );
+		statusDismiss.title = I.dismissSaveError;
+		statusDismiss.addEventListener( 'click', function () {
+			statusEl.classList.add( 'maestro-status-dismissed' );
+			statusDismiss.hidden = true;
+			var target = bar.querySelector( 'button:not([disabled]):not([hidden]):not(.maestro-status-dismiss)' );
+			if ( target ) { target.focus(); }
+		} );
+		bar.appendChild( statusDismiss );
 
 		// Shared panel — empty/hidden until something is selected.
 		var p = el( 'div', 'maestro-panel' );
@@ -764,11 +880,12 @@
 		// carries the same string.
 		var renameLabel = el( 'label', 'screen-reader-text' );
 		renameLabel.setAttribute( 'for', 'maestro-rename-field' );
-		renameLabel.textContent = I.renamePlaceholder;
+		setText( renameLabel, I.renamePlaceholder );
 		var rename = el( 'input', 'maestro-rename-input' );
 		rename.type = 'text';
 		rename.id = 'maestro-rename-field';
 		rename.placeholder = I.renamePlaceholder;
+		rename.dir = 'auto'; // a typed or translated title sets its own direction
 		rename.addEventListener( 'keydown', function ( e ) {
 			if ( e.key === 'Enter' ) {
 				e.preventDefault();
@@ -779,6 +896,7 @@
 			}
 		} );
 		rename.addEventListener( 'blur', commitRename );
+		rename.addEventListener( 'focus', liftToolbarAboveKeyboard );
 
 		// ▲/▼ reorder buttons — Tab-reachable from the rename input, OS-independent.
 		// These are the primary reorder affordance; the existing Alt+Arrow path remains
@@ -892,6 +1010,30 @@
 		iconButton( help, 'dashicons-editor-help', I.tourHelp );
 		help.addEventListener( 'click', startTour );
 
+		// Menu-wide settings (Phase 28-03; DECISION-settings-surface.md). The
+		// right zone already holds the one global control, Reset All, so a
+		// global setting reads as global here rather than as a property of the
+		// selected row.
+		var settings = el( 'button', 'button maestro-settings-btn' );
+		settings.type = 'button';
+		settings.setAttribute( 'aria-haspopup', 'dialog' );
+		iconButton( settings, 'dashicons-admin-settings', I.settings );
+		settings.addEventListener( 'click', function () { openSettings( settings ); } );
+
+		// Hiding profiles (Phase 27) are menu-wide too, so they sit beside
+		// Settings. Gated like the people groups: without `list_users` there
+		// is nothing to show and the save keeps the stored profiles.
+		if ( D.canPickUsers ) {
+			profilesBtn = el( 'button', 'button maestro-profiles-btn' );
+			profilesBtn.type = 'button';
+			profilesBtn.setAttribute( 'aria-haspopup', 'dialog' );
+			iconButton( profilesBtn, 'dashicons-groups', I.profiles );
+			profilesBtn.addEventListener( 'click', function () { openProfiles( profilesBtn ); } );
+			right.appendChild( profilesBtn );
+		}
+		var preview = buildPreviewPicker();
+		if ( preview ) { right.appendChild( preview ); }
+		right.appendChild( settings );
 		right.appendChild( help );
 		right.appendChild( resetAll );
 		bar.appendChild( right );
@@ -921,11 +1063,16 @@
 		var menuWrap = document.getElementById( 'adminmenuwrap' );
 		var hamburger = document.getElementById( 'wp-admin-bar-menu-toggle' );
 
-		if ( menuWrap && hamburger && hamburger.offsetParent !== null ) {
-			menuWrap.appendChild( bar );
-		} else {
-			document.body.appendChild( bar );
+		function mountToolbar() {
+			var parent = menuWrap && hamburger && hamburger.offsetParent !== null ? menuWrap : document.body;
+			if ( bar.parentNode !== parent ) { parent.appendChild( bar ); }
 		}
+		bar.querySelectorAll( '.maestro-icon-btn, .maestro-vis-btn, .maestro-settings-btn, .maestro-profiles-btn, .maestro-preview-toggle, .maestro-tour-help' ).forEach( function ( button ) {
+			button.setAttribute( 'aria-haspopup', 'dialog' );
+			button.setAttribute( 'aria-expanded', 'false' );
+		} );
+		mountToolbar();
+		window.addEventListener( 'resize', mountToolbar );
 
 		bindAdminBarExit();
 	}
@@ -975,7 +1122,7 @@
 		var crumb = m.isSub
 			? ( ( model[ m.parent ] ? model[ m.parent ].title : m.parent ) + ' › ' + m.title )
 			: m.title;
-		panel.label.textContent = crumb;
+		setText( panel.label, crumb );
 
 		// A separator can only be moved or removed; an item can gain one below
 		// it (top level only, and not where core would drop it as a duplicate).
@@ -1030,6 +1177,30 @@
 		scheduleAutosave();
 	}
 
+	// iOS keeps fixed elements on the layout viewport, so its keyboard covers
+	// the bottom toolbar. While the name field is edited, follow the visible
+	// bottom edge instead, never lifting the toolbar off the top of the screen.
+	function liftToolbarAboveKeyboard() {
+		var v = window.visualViewport;
+		var bar = panel.rename.closest( '.maestro-toolbar' );
+		if ( ! v || ! bar || ! ( isPhoneViewport() || touchPointer() ) ) { return; }
+		function place() {
+			var lift = window.innerHeight - ( v.offsetTop + v.height );
+			lift = Math.min( lift, window.innerHeight - bar.offsetHeight );
+			bar.style.bottom = lift > 0 ? Math.round( lift ) + 'px' : '';
+		}
+		function stop() {
+			v.removeEventListener( 'resize', place );
+			v.removeEventListener( 'scroll', place );
+			panel.rename.removeEventListener( 'blur', stop );
+			bar.style.bottom = '';
+		}
+		v.addEventListener( 'resize', place );
+		v.addEventListener( 'scroll', place );
+		panel.rename.addEventListener( 'blur', stop );
+		place();
+	}
+
 	function updateMenuLabel( key ) {
 		var li = liForKey( key );
 		if ( ! li ) { return; }
@@ -1070,6 +1241,7 @@
 		search.type = 'search';
 		search.setAttribute( 'aria-label', I.iconSearch );
 		search.placeholder = I.iconSearch;
+		search.dir = 'auto';
 		pop.appendChild( search );
 
 		// --- "no icon" escape hatch ---
@@ -1222,9 +1394,615 @@
 			}
 		} );
 
-		placePopover( pop, anchorBtn );
+		var reposition = placePopover( pop, anchorBtn );
 		applyFilter();
-		search.focus();
+		// The grid only fills in applyFilter(), so the first placement measured
+		// a near-empty popover: placed above the anchor by that height, the full
+		// one ran off the bottom of a short screen. Once, so later filtering
+		// still does not move the grid under the pointer.
+		reposition();
+		focusDialogControl( pop, search );
+	}
+
+	/* ---------- menu-wide settings: menu width (Phase 28-03) -------------- */
+
+	/*
+	 * The width has two controls on purpose (DECISION-settings-surface.md): a
+	 * field in the Settings dialog, which is the precise and labelled path, and
+	 * a handle on the menu's edge, which is the discoverable one. Both go
+	 * through setMenuWidth(), so there is one preview and one save path.
+	 *
+	 * The preview changes the MENU, not --maestro-menu-width: 28-01 measures the
+	 * rendered menu, so the toolbar follows by itself, and a width another
+	 * plugin forces with !important visibly does not change. That is also how
+	 * the dialog knows to say so.
+	 */
+	function previewMenuWidth() {
+		if ( ! widthPreviewEl ) {
+			widthPreviewEl = el( 'style' );
+			widthPreviewEl.id = 'maestro-menu-width-preview';
+			// After the server's own rule, so at equal specificity this one wins.
+			document.body.appendChild( widthPreviewEl );
+		}
+		widthPreviewEl.textContent = window.maestroLogic.menuWidthCss( menuWidth || widthBounds.default );
+	}
+
+	function setMenuWidth( value ) {
+		var next = window.maestroLogic.clampMenuWidth( value, widthBounds );
+		if ( next === menuWidth ) {
+			syncWidthControls();
+			return;
+		}
+		menuWidth = next;
+		previewMenuWidth();
+		syncWidthControls();
+		// Debounced: the preview is immediate, the writes are not one per pixel.
+		scheduleAutosave();
+	}
+
+	/**
+	 * The width another plugin is holding the menu at, or null when the
+	 * rendered menu is the width Maestro asked for. Only meaningful where the
+	 * width applies at all: 961px and up, not folded.
+	 */
+	function widthOverriddenAt() {
+		var wrap = document.getElementById( 'adminmenuwrap' );
+		if ( ! wrap || window.innerWidth < 961 || document.body.classList.contains( 'folded' ) ) {
+			return null;
+		}
+		var rendered = Math.round( wrap.getBoundingClientRect().width );
+		return rendered && rendered !== ( menuWidth || widthBounds.default ) ? rendered : null;
+	}
+
+	function widthStateText( overridden ) {
+		if ( overridden ) {
+			return I.widthOverridden.replace( '%d', String( overridden ) );
+		}
+		return menuWidth
+			? I.menuWidthCustom.replace( '%d', String( menuWidth ) )
+			: I.menuWidthDefault.replace( '%d', String( widthBounds.default ) );
+	}
+
+	function syncWidthControls() {
+		var current = menuWidth || widthBounds.default;
+		var valueText = I.menuWidthValue.replace( '%d', String( current ) );
+
+		if ( widthHandle ) {
+			// While another plugin holds the width, the handle reports the width
+			// on screen and says why it cannot change it, rather than a value
+			// that moving it would not produce.
+			var held = widthOverriddenAt();
+			// aria-valuenow must stay within valuemin..valuemax; the exact width
+			// goes in the valuetext.
+			widthHandle.setAttribute( 'aria-valuenow', String( held ? Math.min( widthBounds.max, Math.max( widthBounds.min, held ) ) : current ) );
+			widthHandle.setAttribute( 'aria-valuetext', held ? widthStateText( held ) : valueText );
+			widthHandle.setAttribute( 'aria-disabled', held ? 'true' : 'false' );
+			widthHandle.classList.toggle( 'is-overridden', !! held );
+		}
+		// A click outside closes the dialog without going through close().
+		if ( widthControls && ! document.contains( widthControls.range ) ) {
+			widthControls = null;
+		}
+		if ( ! widthControls ) { return; }
+
+		var c = widthControls;
+		c.range.value = String( current );
+		c.range.setAttribute( 'aria-valuetext', valueText );
+		// Leave the number alone while someone is typing in it: "2" on the way
+		// to "240" must not snap to the minimum under their cursor.
+		if ( document.activeElement !== c.number ) {
+			c.number.value = String( current );
+		}
+		c.reset.disabled = ! menuWidth;
+
+		// Measure after the preview has laid out.
+		window.requestAnimationFrame( function () {
+			if ( widthControls === c ) {
+				var over = widthOverriddenAt();
+				setText( c.state, widthStateText( over ) );
+				c.state.classList.toggle( 'is-overridden', !! over );
+			}
+		} );
+	}
+
+	function openSettings( anchorBtn ) {
+		if ( window.innerWidth < 961 ) { return; }
+		closePopovers();
+
+		var pop = el( 'div', 'maestro-popover maestro-settings-popover' );
+		pop.setAttribute( 'role', 'dialog' );
+		pop.setAttribute( 'aria-modal', 'true' );
+		pop.setAttribute( 'aria-labelledby', 'maestro-settings-title' );
+
+		var title = el( 'h2', 'maestro-settings-title', I.menuWidth );
+		title.id = 'maestro-settings-title';
+		pop.appendChild( title );
+
+		var group = el( 'div', 'maestro-width-field' );
+		var label = el( 'label', 'maestro-width-label screen-reader-text', I.menuWidth );
+		label.htmlFor = 'maestro-width-range';
+		group.appendChild( label );
+
+		var row = el( 'div', 'maestro-width-row' );
+		var range = el( 'input', 'maestro-width-range' );
+		range.type = 'range';
+		range.id = 'maestro-width-range';
+		range.min = String( widthBounds.min );
+		range.max = String( widthBounds.max );
+		range.step = '1';
+		range.setAttribute( 'aria-describedby', 'maestro-width-state maestro-width-hint' );
+		row.appendChild( range );
+
+		var number = el( 'input', 'maestro-width-number' );
+		number.type = 'number';
+		number.min = range.min;
+		number.max = range.max;
+		number.step = '1';
+		number.setAttribute( 'aria-label', I.menuWidthPx );
+		number.setAttribute( 'aria-describedby', 'maestro-width-state' );
+		row.appendChild( number );
+
+		var unit = el( 'span', 'maestro-width-unit', 'px' );
+		unit.setAttribute( 'aria-hidden', 'true' );
+		row.appendChild( unit );
+		group.appendChild( row );
+
+		var state = el( 'p', 'maestro-width-state' );
+		state.id = 'maestro-width-state';
+		group.appendChild( state );
+
+		var hint = el( 'p', 'maestro-width-hint description', I.menuWidthHint );
+		hint.id = 'maestro-width-hint';
+		group.appendChild( hint );
+		pop.appendChild( group );
+
+		var actions = el( 'div', 'maestro-settings-actions' );
+		var reset = el( 'button', 'button maestro-width-reset', I.widthUseDefault );
+		reset.type = 'button';
+		var done = el( 'button', 'button button-primary maestro-settings-done', I.tourDone );
+		done.type = 'button';
+		actions.appendChild( reset );
+		addDialogClose( pop, done );
+		pop.appendChild( actions );
+
+		widthControls = { range: range, number: number, state: state, reset: reset };
+
+		range.addEventListener( 'input', function () { setMenuWidth( range.value ); } );
+		// While typing, apply only values already in range; settle on change.
+		number.addEventListener( 'input', function () {
+			var n = parseInt( number.value, 10 );
+			if ( n >= widthBounds.min && n <= widthBounds.max ) { setMenuWidth( n ); }
+		} );
+		number.addEventListener( 'change', function () {
+			// Number() so "250.5" or "1e3" round and clamp like the server does;
+			// anything unparseable keeps the current width instead of resetting it.
+			var n = number.value === '' ? widthBounds.default : Number( number.value );
+			setMenuWidth( isFinite( n ) ? n : ( menuWidth || widthBounds.default ) );
+			number.value = String( menuWidth || widthBounds.default );
+		} );
+		reset.addEventListener( 'click', function () {
+			setMenuWidth( widthBounds.default );
+			speak( I.widthDefaultSet );
+			range.focus();
+		} );
+
+		function close() {
+			widthControls = null;
+			closePopovers();
+			anchorBtn.focus();
+		}
+		done.addEventListener( 'click', close );
+
+		// Escape closes and restores focus; Tab is trapped within the dialog.
+		pop.addEventListener( 'keydown', function ( e ) {
+			if ( e.key === 'Escape' ) {
+				e.preventDefault();
+				e.stopPropagation();
+				return;
+			}
+			if ( e.key !== 'Tab' ) { return; }
+			var focusable = Array.prototype.filter.call(
+				pop.querySelectorAll( 'input, button' ),
+				function ( n ) { return ! n.disabled && n.offsetParent !== null; }
+			);
+			if ( ! focusable.length ) { return; }
+			var first = focusable[ 0 ];
+			var last  = focusable[ focusable.length - 1 ];
+			if ( e.shiftKey && document.activeElement === first ) {
+				e.preventDefault();
+				last.focus();
+			} else if ( ! e.shiftKey && document.activeElement === last ) {
+				e.preventDefault();
+				first.focus();
+			}
+		} );
+
+		// Core dismisses the responsive menu on Escape keyup. Keep the dialog
+		// mounted until that event so it can consume it before returning focus.
+		pop.addEventListener( 'keyup', function ( e ) {
+			// The dialog owns Tab. Core otherwise queues an outside-focus
+			// check against this node, which becomes detached if Escape follows.
+			if ( e.key === 'Tab' ) { e.stopPropagation(); }
+			if ( e.key === 'Escape' ) {
+				e.stopPropagation();
+				close();
+			}
+		} );
+
+		placePopover( pop, anchorBtn );
+		syncWidthControls();
+		range.focus();
+	}
+
+	/*
+	 * The Hiding profiles dialog (Phase 27): create, rename and delete
+	 * profiles and choose who is in each. Which items a profile hides is set
+	 * per item in the Visibility popover, so this dialog never lists items.
+	 *
+	 * It reuses the Settings dialog's shell (maestro-settings-popover), so it
+	 * gets the same placement inside the responsive menu, the same focus trap
+	 * and the same Escape handling. Every change autosaves.
+	 */
+	function openProfiles( anchorBtn ) {
+		closePopovers();
+		var limits = D.profileLimits || { profiles: 20, members: 50, name: 40 };
+
+		var pop = el( 'div', 'maestro-popover maestro-settings-popover maestro-profiles-popover' );
+		pop.setAttribute( 'role', 'dialog' );
+		pop.setAttribute( 'aria-modal', 'true' );
+		pop.setAttribute( 'aria-labelledby', 'maestro-profiles-title' );
+
+		var title = el( 'h2', 'maestro-settings-title', I.profiles );
+		title.id = 'maestro-profiles-title';
+		pop.appendChild( title );
+		var intro = el( 'p', 'maestro-profiles-intro description', I.profilesIntro );
+		intro.id = 'maestro-profiles-intro';
+		pop.setAttribute( 'aria-describedby', intro.id );
+		pop.appendChild( intro );
+
+		var list = el( 'div', 'maestro-profiles-list' );
+		pop.appendChild( list );
+
+		// The add row: a name field and its button, with one live message line
+		// shared by the whole dialog for refusals (empty, taken, limit).
+		var add = el( 'div', 'maestro-profile-add' );
+		var addLabel = el( 'label', 'screen-reader-text', I.profileNewName );
+		addLabel.htmlFor = 'maestro-profile-new';
+		var addInput = el( 'input', 'maestro-profile-new' );
+		addInput.type = 'text';
+		addInput.id = 'maestro-profile-new';
+		addInput.dir = 'auto';
+		addInput.maxLength = limits.name;
+		addInput.placeholder = I.profileNewName;
+		addInput.setAttribute( 'autocomplete', 'off' );
+		addInput.setAttribute( 'aria-describedby', 'maestro-profiles-msg' );
+		var addBtn = el( 'button', 'button maestro-profile-add-btn', I.profileAdd );
+		addBtn.type = 'button';
+		add.appendChild( addLabel );
+		add.appendChild( addInput );
+		add.appendChild( addBtn );
+		pop.appendChild( add );
+
+		var msg = el( 'p', 'maestro-profiles-msg' );
+		msg.id = 'maestro-profiles-msg';
+		msg.setAttribute( 'aria-live', 'polite' );
+		msg.hidden = true;
+		pop.appendChild( msg );
+
+		var done = el( 'button', 'button button-primary maestro-settings-done', I.tourDone );
+		done.type = 'button';
+		addDialogClose( pop, done );
+
+		function say( text ) {
+			setText( msg, text || '' );
+			msg.hidden = ! text;
+		}
+
+		function problemText( problem ) {
+			return 'empty' === problem ? I.profileNameEmpty : ( 'taken' === problem ? I.profileNameTaken : '' );
+		}
+
+		// Every item's profile axes, plus the stored hides of items not on
+		// screen, so a delete confirmation counts what the save will drop.
+		function assignments() {
+			var out = Object.keys( model ).map( function ( key ) {
+				return { key: key, own: model[ key ].hiddenProfiles, child: model[ key ].childHiddenProfiles };
+			} );
+			return window.maestroLogic.carryProfileHides( out, profileCarry );
+		}
+
+		function renderList() {
+			list.textContent = '';
+			profiles.forEach( function ( p ) {
+				list.appendChild( buildProfileRow( p ) );
+			} );
+			addInput.disabled = false;
+			addBtn.disabled = false;
+		}
+
+		function buildProfileRow( p ) {
+			var row = el( 'section', 'maestro-profile' );
+			row.dataset.profileId = p.id;
+
+			var guidance = el( 'p', 'maestro-profile-guidance description', I.profileGuidance );
+			guidance.id = 'maestro-profile-guidance-' + p.id;
+
+			var head = el( 'div', 'maestro-profile-head' );
+			var name = el( 'input', 'maestro-profile-name' );
+			name.type = 'text';
+			name.value = p.name;
+			name.dir = 'auto';
+			name.maxLength = limits.name;
+			name.setAttribute( 'aria-label', I.profileName );
+			name.setAttribute( 'aria-describedby', guidance.id );
+			name.setAttribute( 'autocomplete', 'off' );
+			head.appendChild( name );
+
+			var del = el( 'button', 'button-link button-link-delete maestro-profile-delete' );
+			del.type = 'button';
+			iconButton( del, 'dashicons-trash', I.profileDelete.replace( '%s', function () { return p.name; } ) );
+			head.appendChild( del );
+			row.appendChild( head );
+			row.appendChild( guidance );
+
+			var picker = buildPersonPicker(
+				I.profileMembers.replace( '%s', function () { return p.name; } ),
+				'maestro-profile-members',
+				function () { return p.users; },
+				function ( arr ) { p.users = arr; },
+				{
+					max: limits.members,
+					selfWarning: I.profileSelfWarning,
+					onChange: scheduleAutosave
+				}
+			);
+			row.appendChild( picker.el );
+
+			// Commit each valid keystroke, so an autosave never carries a name
+			// the server would refuse; an invalid one is flagged and, on
+			// leaving the field, put back.
+			name.addEventListener( 'input', function () {
+				var problem = window.maestroLogic.profileNameProblem( name.value, profiles, p.id );
+				if ( problem ) {
+					name.setAttribute( 'aria-invalid', 'true' );
+					name.setAttribute( 'aria-describedby', guidance.id + ' ' + msg.id );
+					say( problemText( problem ) );
+					return;
+				}
+				name.removeAttribute( 'aria-invalid' );
+				name.setAttribute( 'aria-describedby', guidance.id );
+				say( '' );
+				p.name = name.value.trim();
+				var membersHead = picker.el.querySelector( '.maestro-vis-head' );
+				if ( membersHead ) { setText( membersHead, I.profileMembers.replace( '%s', function () { return p.name; } ) ); }
+				var delLabel = I.profileDelete.replace( '%s', function () { return p.name; } );
+				del.setAttribute( 'aria-label', delLabel );
+				del.title = delLabel;
+				setText( del.querySelector( '.maestro-btn-label' ), delLabel );
+				scheduleAutosave();
+			} );
+			name.addEventListener( 'change', function () {
+				if ( 'true' === name.getAttribute( 'aria-invalid' ) ) {
+					name.value = p.name;
+					name.removeAttribute( 'aria-invalid' );
+					name.setAttribute( 'aria-describedby', guidance.id );
+					say( '' );
+				}
+			} );
+
+			del.addEventListener( 'click', function ( e ) {
+				// renderList() detaches this button before placePopover()'s
+				// outside-click handler runs, which would close the dialog.
+				e.stopPropagation();
+				var count = window.maestroLogic.profileItemCount( p.id, assignments() );
+				// Function replacers: a name is user text, and a "$&" in it would
+				// otherwise be read as a replacement pattern.
+				var question = window.maestroLogic.profileDeleteMessage( p.name, count, p.users.length, I );
+				if ( ! window.confirm( question ) ) { return; }
+				deleteProfile( p.id );
+				renderList();
+				say( '' );
+				speak( I.profileDeleted );
+				focusDialogControl( pop, addInput );
+			} );
+
+			return row;
+		}
+
+		function addProfile() {
+			if ( profiles.length >= limits.profiles ) {
+				say( I.profileLimit.replace( '%d', String( limits.profiles ) ) );
+				return;
+			}
+			var problem = window.maestroLogic.profileNameProblem( addInput.value, profiles );
+			if ( problem ) {
+				addInput.setAttribute( 'aria-invalid', 'true' );
+				say( problemText( problem ) );
+				addInput.focus();
+				return;
+			}
+			var id = window.maestroLogic.nextProfileId( profiles, profileIdFloor );
+			profileIdFloor = Number( id.slice( 2 ) );
+			var p = { id: id, name: addInput.value.trim(), users: [] };
+			profiles.push( p );
+			addInput.value = '';
+			addInput.removeAttribute( 'aria-invalid' );
+			list.appendChild( buildProfileRow( p ) );
+			say( profiles.length >= limits.profiles ? I.profileLimit.replace( '%d', String( limits.profiles ) ) : '' );
+			speak( I.profileAdded );
+			scheduleAutosave();
+			// Straight on to choosing who is in it.
+			var search = list.lastChild.querySelector( '.maestro-user-search' );
+			focusDialogControl( pop, search || addInput );
+		}
+
+		addBtn.addEventListener( 'click', function ( e ) {
+			e.stopPropagation();
+			addProfile();
+		} );
+		addInput.addEventListener( 'keydown', function ( e ) {
+			if ( e.key === 'Enter' ) {
+				e.preventDefault();
+				addProfile();
+			}
+		} );
+		addInput.addEventListener( 'input', function () {
+			addInput.removeAttribute( 'aria-invalid' );
+			say( '' );
+		} );
+
+		function close() {
+			closePopovers();
+			anchorBtn.focus();
+		}
+		done.addEventListener( 'click', close );
+
+		// Escape closes and restores focus; Tab is trapped within the dialog.
+		// Same handling as openSettings(), including the keyup ordering core's
+		// responsive menu needs.
+		pop.addEventListener( 'keydown', function ( e ) {
+			if ( e.key === 'Escape' ) {
+				e.preventDefault();
+				e.stopPropagation();
+				return;
+			}
+			if ( e.key !== 'Tab' ) { return; }
+			var focusable = Array.prototype.filter.call(
+				pop.querySelectorAll( 'input, button' ),
+				function ( n ) { return ! n.hidden && ! n.disabled && n.offsetParent !== null; }
+			);
+			if ( ! focusable.length ) { return; }
+			var first = focusable[ 0 ];
+			var last  = focusable[ focusable.length - 1 ];
+			if ( e.shiftKey && document.activeElement === first ) {
+				e.preventDefault();
+				last.focus();
+			} else if ( ! e.shiftKey && document.activeElement === last ) {
+				e.preventDefault();
+				first.focus();
+			}
+		} );
+		pop.addEventListener( 'keyup', function ( e ) {
+			if ( e.key === 'Tab' ) { e.stopPropagation(); }
+			if ( e.key === 'Escape' ) {
+				e.stopPropagation();
+				close();
+			}
+		} );
+
+		renderList();
+		placePopover( pop, anchorBtn );
+		focusDialogControl( pop, profiles.length ? list.querySelector( '.maestro-profile-name' ) : addInput );
+	}
+
+	// Remove a profile and every item's reference to it. The save rebuilds
+	// the map from the model, so this one pass is the whole cleanup.
+	function deleteProfile( id ) {
+		profiles = profiles.filter( function ( p ) { return p.id !== id; } );
+		// Its unrendered hides go with it; buildProfilesPayload() would skip
+		// them anyway, but only while no profile reuses the ID.
+		profileCarry = window.maestroLogic.dropProfileCarry( profileCarry, id );
+		Object.keys( model ).forEach( function ( key ) {
+			var m = model[ key ];
+			var own   = window.maestroLogic.isProfileAssigned( m.hiddenProfiles, id );
+			var child = window.maestroLogic.isProfileAssigned( m.childHiddenProfiles, id );
+			if ( ! own && ! child ) { return; }
+			m.hiddenProfiles      = window.maestroLogic.toggleProfile( m.hiddenProfiles, id, false );
+			m.childHiddenProfiles = window.maestroLogic.toggleProfile( m.childHiddenProfiles, id, false );
+			refreshHiddenMarker( key );
+			refreshModifiedIndicator( key );
+		} );
+		scheduleAutosave();
+	}
+
+	/*
+	 * The edge handle follows the WAI-ARIA window-splitter pattern: a focusable
+	 * role="separator" with a value, so the drag has a keyboard twin (arrows,
+	 * Shift for bigger steps, Home for the default, End for the maximum) and is
+	 * not a pointer-only control.
+	 */
+	function bindWidthHandle() {
+		var wrap = document.getElementById( 'adminmenuwrap' );
+		if ( ! wrap ) { return; }
+
+		var rtl = document.body.classList.contains( 'rtl' );
+		var h = el( 'div', 'maestro-width-handle' );
+		h.tabIndex = 0;
+		h.setAttribute( 'role', 'separator' );
+		h.setAttribute( 'aria-orientation', 'vertical' );
+		h.setAttribute( 'aria-label', I.menuWidthHandle );
+		h.setAttribute( 'aria-valuemin', String( widthBounds.min ) );
+		h.setAttribute( 'aria-valuemax', String( widthBounds.max ) );
+		h.setAttribute( 'aria-controls', 'adminmenuwrap' );
+		h.title = I.menuWidthHandle;
+		wrap.appendChild( h );
+		widthHandle = h;
+		syncWidthControls();
+
+		// When another plugin holds the width, say so instead of saving a value
+		// that would change nothing on screen.
+		function blockedByOverride() {
+			var over = widthOverriddenAt();
+			if ( over ) {
+				speak( I.widthOverridden.replace( '%d', String( over ) ) );
+			}
+			return !! over;
+		}
+
+		var dragging = null;
+		h.addEventListener( 'pointerdown', function ( e ) {
+			if ( e.button !== 0 || dragging !== null ) { return; }
+			e.preventDefault();
+			if ( blockedByOverride() ) { return; }
+			dragging = e.pointerId;
+			h.setPointerCapture( e.pointerId );
+			document.body.classList.add( 'maestro-resizing' );
+
+			function move( ev ) {
+				if ( ev.pointerId !== dragging ) { return; }
+				// Taken over mid-drag: stop rather than save widths that no
+				// longer show.
+				if ( blockedByOverride() ) {
+					end( ev );
+					return;
+				}
+				var r = wrap.getBoundingClientRect();
+				var w = window.maestroLogic.menuWidthFromPointer( ev.clientX, r, rtl, widthBounds );
+				setMenuWidth( w === null ? widthBounds.default : w );
+			}
+			function end( ev ) {
+				if ( ev.pointerId !== dragging ) { return; }
+				dragging = null;
+				document.body.classList.remove( 'maestro-resizing' );
+				h.removeEventListener( 'pointermove', move );
+				h.removeEventListener( 'pointerup', end );
+				h.removeEventListener( 'pointercancel', end );
+				h.removeEventListener( 'lostpointercapture', end );
+			}
+			h.addEventListener( 'pointermove', move );
+			h.addEventListener( 'pointerup', end );
+			h.addEventListener( 'pointercancel', end );
+			h.addEventListener( 'lostpointercapture', end );
+		} );
+		// The click that ends a drag must not count as a click outside an open
+		// popover and close it.
+		h.addEventListener( 'click', function ( e ) { e.stopPropagation(); } );
+
+		h.addEventListener( 'keydown', function ( e ) {
+			var current = menuWidth || widthBounds.default;
+			var step = e.shiftKey ? 20 : 4;
+			var grow = rtl ? 'ArrowLeft' : 'ArrowRight';
+			var shrink = rtl ? 'ArrowRight' : 'ArrowLeft';
+			var next = null;
+			if ( e.key === grow || e.key === 'ArrowUp' ) { next = current + step; }
+			else if ( e.key === shrink || e.key === 'ArrowDown' ) { next = current - step; }
+			else if ( e.key === 'Home' ) { next = widthBounds.min; }
+			else if ( e.key === 'End' ) { next = widthBounds.max; }
+			if ( next === null ) { return; }
+			e.preventDefault();
+			if ( blockedByOverride() ) { return; }
+			setMenuWidth( next );
+		} );
 	}
 
 	// Reflect an icon value into the rendered menu image. The picker supplies a
@@ -1356,8 +2134,83 @@
 			group.setAttribute( 'aria-labelledby', headEl.id );
 			group.appendChild( headEl );
 			var rows = {}; // roleKey -> { cb, row, hint }
+			var roleKeys = Object.keys( D.roles );
 
-			Object.keys( D.roles ).forEach( function ( roleKey ) {
+			// Phase 29 (UX-14): "All other roles", a tri-state checkbox above the
+			// rows that ticks every role the editing user does not hold, in one
+			// save. Its targets come from the tested helpers in maestro-logic.js:
+			// never the user's own roles, never a locked row. Its state follows
+			// the rows (none, some, all), shown with the native indeterminate
+			// flag, which assistive tech reads as "mixed".
+			var allRow = el( 'label', 'maestro-vis-row maestro-vis-all' );
+			var allCb  = el( 'input', 'maestro-vis-all-cb' );
+			allCb.type = 'checkbox';
+			var allText = el( 'span', '', I.allOtherRoles );
+			allText.id = 'maestro-vis-all-' + ( ++groupIdSeq );
+			// Name it "<heading> All other roles": the same words appear in both
+			// role groups, so the heading is what tells them apart.
+			allCb.setAttribute( 'aria-labelledby', headEl.id + ' ' + allText.id );
+			allRow.appendChild( allCb );
+			allRow.appendChild( document.createTextNode( ' ' ) );
+			allRow.appendChild( allText );
+			var ownNames = ( D.userRoles || [] )
+				.filter( function ( r ) { return D.roles[ r ]; } )
+				.map( function ( r ) { return D.roles[ r ]; } );
+			if ( ownNames.length ) {
+				allRow.appendChild( document.createTextNode( ' ' ) );
+				var skips = el( 'span', 'maestro-vis-all-skips', '(' + I.allOtherRolesSkips.replace( '%s', ownNames.join( ', ' ) ) + ')' );
+				skips.id = 'maestro-vis-all-skips-' + groupIdSeq;
+				allRow.appendChild( skips );
+				allCb.setAttribute( 'aria-describedby', skips.id );
+			}
+			group.appendChild( allRow );
+			var limitStatus = el( 'p', 'maestro-role-limit description' );
+			limitStatus.id = 'maestro-role-limit-' + groupIdSeq;
+			limitStatus.hidden = true;
+			group.appendChild( limitStatus );
+			var descriptions = allCb.getAttribute( 'aria-describedby' );
+			allCb.setAttribute( 'aria-describedby', ( descriptions ? descriptions + ' ' : '' ) + limitStatus.id );
+
+			function allTargets() {
+				return window.maestroLogic.selectAllRoleTargets( roleKeys, D.userRoles, opts.isLocked );
+			}
+
+			// A select-all of fewer than two roles is noise, so the row shows only
+			// when it would tick at least two. Locks can change that while the
+			// popover is open, so this re-runs from refresh().
+			function refreshAll() {
+				var targets = allTargets();
+				var state   = window.maestroLogic.selectAllState( getSet(), targets );
+				allRow.hidden      = targets.length < 2;
+				allCb.checked      = 'all' === state;
+				allCb.indeterminate = 'some' === state;
+				setText( limitStatus, '' );
+				limitStatus.hidden = true;
+			}
+
+			allCb.addEventListener( 'change', function () {
+				var targets = allTargets();
+				var on      = 'all' !== window.maestroLogic.selectAllState( getSet(), targets );
+				var next = window.maestroLogic.applySelectAll( getSet(), targets, on, Number( D.maxHiddenRoles ) );
+				if ( next === null ) {
+					// Refuse atomically: saving a prefix would say "all" while the
+					// server silently truncates it. Keep the previous choices.
+					refresh();
+					var message = I.roleLimitReached.replace( '%d', String( D.maxHiddenRoles ) );
+					setText( limitStatus, message );
+					limitStatus.hidden = false;
+					speak( message, 'polite' );
+					return;
+				}
+				setSet( next );
+				if ( opts.onToggle ) { opts.onToggle(); }
+				refresh();
+				refreshModifiedIndicator( slug );
+				scheduleAutosave();
+				speak( ( on ? I.allOtherRolesOn : I.allOtherRolesOff ).replace( '%s', heading ), 'polite' );
+			} );
+
+			roleKeys.forEach( function ( roleKey ) {
 				var row = el( 'label', 'maestro-vis-row' );
 				var cb  = el( 'input' );
 				cb.type = 'checkbox';
@@ -1382,6 +2235,7 @@
 						setSet( set.filter( function ( r ) { return r !== roleKey; } ) );
 					}
 					if ( opts.onToggle ) { opts.onToggle(); }
+					refreshAll();
 					refreshModifiedIndicator( slug );
 					scheduleAutosave();
 				} );
@@ -1419,7 +2273,7 @@
 			// depends on (COMPAT-10: toggling "Hide this item from:" re-derives
 			// "Hide its sub-items from:"'s locked rows without closing the popover).
 			function refresh() {
-				Object.keys( D.roles ).forEach( function ( roleKey ) {
+				roleKeys.forEach( function ( roleKey ) {
 					var r      = rows[ roleKey ];
 					var locked = !! ( opts.isLocked && opts.isLocked( roleKey ) );
 
@@ -1438,7 +2292,7 @@
 						r.cb.setAttribute( 'aria-disabled', 'true' );
 						r.row.classList.add( 'maestro-vis-locked' );
 						var reason = opts.lockedHint( roleKey );
-						r.hint.textContent = reason;
+						setText( r.hint, reason );
 						r.row.title = reason;
 					} else {
 						r.cb.checked  = getSet().indexOf( roleKey ) !== -1;
@@ -1449,6 +2303,7 @@
 						r.row.removeAttribute( 'title' );
 					}
 				} );
+				refreshAll();
 			}
 
 			refresh();
@@ -1463,18 +2318,11 @@
 			function () { return model[ slug ].hiddenRoles; },
 			function ( arr ) {
 				model[ slug ].hiddenRoles = arr;
-				var li = liForKey( slug );
-				if ( li ) {
-					// The marker means "this row has a hide rule of its own", which
-					// is EITHER axis. Testing hiddenRoles alone would clear it when
-					// the last role is unchecked while a person rule is still in
-					// force — the row would look untouched until a reload rebuilt
-					// it. Matches initModel() and the user group's own setSet.
-					li.classList.toggle(
-						'maestro-has-hidden',
-						model[ slug ].hiddenRoles.length > 0 || ( model[ slug ].hiddenUsers || [] ).length > 0
-					);
-				}
+				// The marker covers EVERY own axis. Testing hiddenRoles alone would
+				// clear it when the last role is unchecked while a person or
+				// profile rule is still in force — the row would look untouched
+				// until a reload rebuilt it.
+				refreshHiddenMarker( slug );
 			},
 			{
 				onToggle: function () {
@@ -1522,227 +2370,17 @@
 			);
 		}
 
-		// ROLE-02: one shared builder for BOTH per-user sections, for the same
-		// reason buildRoleGroup() is shared — four hand-rolled groups in one
-		// popover is where "toggling one group edits another's model field"
-		// bugs come from. getSet/setSet bind the section to its model field.
-		function buildUserGroup( heading, groupClass, getSet, setSet, opts ) {
-			opts = opts || {};
-			var group = el( 'div', 'maestro-vis-group maestro-user-group ' + groupClass );
-
-			// Same programmatic-group treatment the role groups get (WCAG 1.3.1):
-			// all four groups list similar-looking controls, so without a name an
-			// AT user cannot tell which axis they are operating.
-			var headEl = el( 'p', 'maestro-vis-head', heading );
-			headEl.id = 'maestro-vis-head-' + ( ++groupIdSeq );
-			group.setAttribute( 'role', 'group' );
-			group.setAttribute( 'aria-labelledby', headEl.id );
-			group.appendChild( headEl );
-
-			var chips = el( 'ul', 'maestro-user-chips' );
-			group.appendChild( chips );
-
-			var searchId = 'maestro-user-search-' + groupIdSeq;
-			var srLabel  = el( 'label', 'screen-reader-text', I.userSearch );
-			srLabel.setAttribute( 'for', searchId );
-			var search = el( 'input', 'maestro-user-search' );
-			search.type = 'search';
-			search.id = searchId;
-			search.placeholder = I.userSearch;
-			search.setAttribute( 'autocomplete', 'off' );
-			group.appendChild( srLabel );
-			group.appendChild( search );
-
-			// Results are a list of real buttons rather than a datalist so they
-			// stay keyboard-operable and styleable across browsers.
-			var results = el( 'ul', 'maestro-user-results' );
-			results.hidden = true;
-			group.appendChild( results );
-
-			var status = el( 'p', 'maestro-user-status' );
-			status.setAttribute( 'aria-live', 'polite' );
-			status.hidden = true;
-			group.appendChild( status );
-
-			var warn = el( 'p', 'maestro-user-selfwarn' );
-			warn.hidden = true;
-			group.appendChild( warn );
-
-			function say( text ) {
-				status.textContent = text;
-				status.hidden = ! text;
-			}
-
-			function refreshSelfWarning() {
-				var isSelf = false;
-				getSet().forEach( function ( t ) {
-					if ( window.maestroLogic.isSelfTarget( t.id, D.userId ) ) { isSelf = true; }
-				} );
-				warn.textContent = isSelf ? I.userSelfWarning : '';
-				warn.hidden = ! isSelf;
-			}
-
-			function afterChange() {
-				renderChips();
-				refreshSelfWarning();
-				if ( opts.onChange ) { opts.onChange(); }
-				refreshModifiedIndicator( slug );
-				scheduleAutosave();
-			}
-
-			function renderChips() {
-				chips.textContent = '';
-				getSet().forEach( function ( target ) {
-					var li = el( 'li', 'maestro-user-chip' );
-					li.appendChild( document.createTextNode( target.name ) );
-
-					var rm = el( 'button', 'maestro-user-chip-remove' );
-					rm.type = 'button';
-					rm.textContent = '×';
-					// The visible label is a bare glyph, so the accessible name has
-					// to carry WHO is being removed — otherwise a screen-reader user
-					// hears a list of identical "remove" buttons.
-					rm.setAttribute( 'aria-label', I.userRemove.replace( '%s', target.name ) );
-					rm.addEventListener( 'click', function ( e ) {
-						// MUST stop propagation. placePopover()'s outside-click
-						// handler closes the popover when the clicked node is not
-						// inside it — and re-rendering the chips below detaches
-						// THIS button before that handler runs, so the click would
-						// read as "outside" and close the whole popover.
-						e.stopPropagation();
-						setSet( window.maestroLogic.removeUserTarget( getSet(), target.id ) );
-						afterChange();
-						search.focus();
-					} );
-					li.appendChild( rm );
-					chips.appendChild( li );
-				} );
-			}
-
-			function atLimit() {
-				return getSet().length >= Number( D.maxHiddenUsers );
-			}
-
-			function pick( user ) {
-				// Stop AT the server's cap rather than letting Config::sanitize()
-				// truncate silently: without this the editor reports a successful
-				// autosave and the extra targets vanish on the next reload, which
-				// contradicts the round-trip guarantee the popover implies.
-				if ( atLimit() ) {
-					results.hidden = true;
-					results.textContent = '';
-					say( I.userLimitReached.replace( '%d', String( D.maxHiddenUsers ) ) );
-					return;
+		// The popover's per-user sections: the shared person picker, bound to
+		// this row's model field and saving like every other popover control.
+		function buildUserGroup( heading, groupClass, getSet, setSet ) {
+			var picker = buildPersonPicker( heading, groupClass, getSet, setSet, {
+				onChange: function () {
+					refreshModifiedIndicator( slug );
+					scheduleAutosave();
 				}
-				setSet( window.maestroLogic.addUserTarget( getSet(), user ) );
-				results.hidden = true;
-				results.textContent = '';
-				search.value = '';
-				say( atLimit() ? I.userLimitReached.replace( '%d', String( D.maxHiddenUsers ) ) : '' );
-				afterChange();
-				search.focus();
-			}
-
-			function renderResults( users ) {
-				results.textContent = '';
-				var shown = users.filter( function ( u ) {
-					return ! window.maestroLogic.isUserTargeted( getSet(), u.id );
-				} );
-				if ( ! shown.length ) {
-					results.hidden = true;
-					say( I.userSearchNone );
-					return;
-				}
-				shown.forEach( function ( u ) {
-					var li  = el( 'li' );
-					var btn = el( 'button', 'maestro-user-result' );
-					btn.type = 'button';
-					btn.textContent = u.name;
-					// Same detach-before-outside-click hazard as the chip remove
-					// button above: pick() empties this list synchronously.
-					btn.addEventListener( 'click', function ( e ) {
-						e.stopPropagation();
-						pick( u );
-					} );
-					li.appendChild( btn );
-					results.appendChild( li );
-				} );
-				results.hidden = false;
-				say( '' );
-			}
-
-			var timer    = null;
-			var inflight = null;
-
-			search.addEventListener( 'input', function () {
-				var q = search.value.trim();
-				if ( timer ) { window.clearTimeout( timer ); }
-
-				// Say so before the round trip rather than after a pointless one.
-				if ( atLimit() ) {
-					results.hidden = true;
-					results.textContent = '';
-					say( I.userLimitReached.replace( '%d', String( D.maxHiddenUsers ) ) );
-					return;
-				}
-
-				// Abort any in-flight request. Without this a fast typist can get
-				// results for a stale prefix whenever an earlier response lands
-				// after a later one.
-				if ( inflight ) { inflight.abort(); inflight = null; }
-
-				if ( q.length < 2 ) {
-					results.hidden = true;
-					results.textContent = '';
-					say( '' );
-					return;
-				}
-
-				timer = window.setTimeout( function () {
-					var ctrl = ( typeof AbortController !== 'undefined' ) ? new AbortController() : null;
-					inflight = ctrl;
-					// On a site with plain permalinks rest_url() already carries a
-					// query string (index.php?rest_route=/wp/v2/users), so the
-					// separator has to be chosen, not assumed — appending a second
-					// "?" silently 404s the search on exactly those sites.
-					var sep = ( D.usersUrl.indexOf( '?' ) === -1 ) ? '?' : '&';
-					// Exclude already-chosen people SERVER-side. Filtering them
-					// out of a 10-row page after the fact means that when the
-					// first ten matches for a common name are all already chips,
-					// the picker reports "no matching people" while valid targets
-					// sit on page two, unreachable without guessing a narrower query.
-					var chosen = window.maestroLogic.userTargetIds( getSet() );
-					var exclude = chosen.length ? '&exclude=' + chosen.join( ',' ) : '';
-					window.fetch(
-						D.usersUrl + sep + 'per_page=10' + exclude + '&search=' + encodeURIComponent( q ),
-						{
-							credentials: 'same-origin',
-							headers: { 'X-WP-Nonce': D.nonce },
-							signal: ctrl ? ctrl.signal : undefined
-						}
-					).then( function ( r ) {
-						if ( ! r.ok ) { throw new Error( 'search failed' ); }
-						return r.json();
-					} ).then( function ( json ) {
-						inflight = null;
-						renderResults( json.map( function ( u ) {
-							return { id: u.id, name: u.name };
-						} ) );
-					} ).catch( function ( err ) {
-						if ( err && err.name === 'AbortError' ) { return; }
-						inflight = null;
-						results.hidden = true;
-						// An explicit failure message: a picker that silently shows
-						// nothing is indistinguishable from a broken one.
-						say( I.userSearchError );
-					} );
-				}, 250 );
 			} );
-
-			renderChips();
-			refreshSelfWarning();
-			pop.appendChild( group );
-			return { refresh: renderChips };
+			pop.appendChild( picker.el );
+			return picker;
 		}
 
 		// Groups 3 and 4 (ROLE-02) require `list_users`. A site that points
@@ -1761,15 +2399,7 @@
 			function () { return model[ slug ].hiddenUsers; },
 			function ( arr ) {
 				model[ slug ].hiddenUsers = arr;
-				var li = liForKey( slug );
-				if ( li ) {
-					// The row badge means "this row has a hide rule of its own",
-					// which is now satisfied by either axis.
-					li.classList.toggle(
-						'maestro-has-hidden',
-						model[ slug ].hiddenRoles.length > 0 || model[ slug ].hiddenUsers.length > 0
-					);
-				}
+				refreshHiddenMarker( slug );
 			}
 		);
 
@@ -1788,7 +2418,83 @@
 			);
 		}
 
+		// Groups 5 and 6 (Phase 27): one checkbox per hiding profile. Behind the
+		// same `list_users` gate as the people groups, because a profile IS a
+		// list of people; the server withholds the registry otherwise.
+		buildProfileGroup(
+			I.hideForProfiles,
+			'maestro-vis-own-profiles',
+			function () { return model[ slug ].hiddenProfiles; },
+			function ( arr ) {
+				model[ slug ].hiddenProfiles = arr;
+				refreshHiddenMarker( slug );
+			}
+		);
+		if ( ! model[ slug ].isSub && model[ slug ].hasChildren ) {
+			buildProfileGroup(
+				I.hideChildrenProfiles,
+				'maestro-vis-children-profiles',
+				function () { return model[ slug ].childHiddenProfiles; },
+				function ( arr ) { model[ slug ].childHiddenProfiles = arr; }
+			);
+		}
+
+		// Profiles are made and filled in their own dialog; the popover only
+		// assigns them. The link is offered under the groups, and in place of
+		// them while there are none yet.
+		var manage = el( 'div', 'maestro-vis-profiles-manage' );
+		if ( ! profiles.length ) {
+			manage.appendChild( el( 'p', 'maestro-vis-profiles-none description', I.profilesNone ) );
+		}
+		var manageBtn = el( 'button', 'button-link maestro-manage-profiles', I.manageProfiles );
+		manageBtn.type = 'button';
+		manageBtn.setAttribute( 'aria-haspopup', 'dialog' );
+		manageBtn.addEventListener( 'click', function ( e ) {
+			// The popover is replaced by the dialog, which detaches this button
+			// before placePopover()'s outside-click handler sees the click.
+			e.stopPropagation();
+			if ( profilesBtn ) { openProfiles( profilesBtn ); }
+		} );
+		manage.appendChild( manageBtn );
+		pop.appendChild( manage );
+
 		} // end if ( D.canPickUsers )
+
+		// One checkbox per profile, bound to a model axis by getSet/setSet like
+		// the role groups. No derived lock: a profile hide is cosmetic and
+		// per-person, so a parent hidden for a profile does not take its
+		// children away for anyone else (the same reason the people groups
+		// have none).
+		function buildProfileGroup( heading, groupClass, getSet, setSet ) {
+			if ( ! profiles.length ) { return null; }
+			var group  = el( 'div', 'maestro-vis-group maestro-profile-group ' + groupClass );
+			var headEl = el( 'p', 'maestro-vis-head', heading );
+			headEl.id = 'maestro-vis-head-' + ( ++groupIdSeq );
+			group.setAttribute( 'role', 'group' );
+			group.setAttribute( 'aria-labelledby', headEl.id );
+			group.appendChild( headEl );
+
+			profiles.forEach( function ( p ) {
+				var row = el( 'label', 'maestro-vis-row' );
+				var cb  = el( 'input' );
+				cb.type = 'checkbox';
+				cb.value = p.id;
+				cb.checked = window.maestroLogic.isProfileAssigned( getSet(), p.id );
+				cb.addEventListener( 'change', function () {
+					setSet( window.maestroLogic.toggleProfile( getSet(), p.id, cb.checked ) );
+					refreshModifiedIndicator( slug );
+					scheduleAutosave();
+				} );
+				row.appendChild( cb );
+				var name = el( 'span', 'maestro-vis-profile-name', p.name );
+				row.appendChild( document.createTextNode( ' ' ) );
+				row.appendChild( name );
+				group.appendChild( row );
+			} );
+
+			pop.appendChild( group );
+			return group;
+		}
 
 		pop.addEventListener( 'keydown', function ( e ) {
 			if ( e.key === 'Escape' ) {
@@ -1827,7 +2533,241 @@
 
 		placePopover( pop, anchorBtn );
 		var initialFocus = pop.querySelector( 'input:not([disabled])' ) || pop;
-		initialFocus.focus();
+		focusDialogControl( pop, initialFocus );
+	}
+
+	/*
+	 * The person picker: chips for the chosen people, and a type-ahead over
+	 * core's users endpoint. One shared builder for the Visibility popover's
+	 * per-user sections (ROLE-02) and a profile's members (Phase 27), for the
+	 * same reason buildRoleGroup() is shared: hand-rolled copies are where
+	 * "toggling one group edits another's field" bugs come from.
+	 *
+	 * getSet/setSet bind the picker to its list of { id, name } pairs.
+	 * opts.onChange runs after every add or remove (save, indicators);
+	 * opts.max and opts.limitText set the cap the server enforces, and
+	 * opts.selfWarning the caution shown while the editor's own account is in
+	 * the list. Returns { el, refresh }; the caller places el.
+	 */
+	function buildPersonPicker( heading, groupClass, getSet, setSet, opts ) {
+		opts = opts || {};
+		var max = Number( opts.max || D.maxHiddenUsers );
+		function limitMsg() {
+			return ( opts.limitText || I.userLimitReached ).replace( '%d', String( max ) );
+		}
+		var group = el( 'div', 'maestro-vis-group maestro-user-group ' + groupClass );
+
+		// Same programmatic-group treatment the role groups get (WCAG 1.3.1):
+		// all four groups list similar-looking controls, so without a name an
+		// AT user cannot tell which axis they are operating.
+		var headEl = el( 'p', 'maestro-vis-head', heading );
+		headEl.id = 'maestro-vis-head-' + ( ++groupIdSeq );
+		group.setAttribute( 'role', 'group' );
+		group.setAttribute( 'aria-labelledby', headEl.id );
+		group.appendChild( headEl );
+
+		var chips = el( 'ul', 'maestro-user-chips' );
+		group.appendChild( chips );
+
+		var searchId = 'maestro-user-search-' + groupIdSeq;
+		var srLabel  = el( 'label', 'screen-reader-text', I.userSearch );
+		srLabel.setAttribute( 'for', searchId );
+		var search = el( 'input', 'maestro-user-search' );
+		search.type = 'search';
+		search.id = searchId;
+		search.placeholder = I.userSearch;
+		search.dir = 'auto';
+		search.setAttribute( 'autocomplete', 'off' );
+		group.appendChild( srLabel );
+		group.appendChild( search );
+
+		// Results are a list of real buttons rather than a datalist so they
+		// stay keyboard-operable and styleable across browsers.
+		var results = el( 'ul', 'maestro-user-results' );
+		results.hidden = true;
+		group.appendChild( results );
+
+		var status = el( 'p', 'maestro-user-status' );
+		status.setAttribute( 'aria-live', 'polite' );
+		status.hidden = true;
+		group.appendChild( status );
+
+		var warn = el( 'p', 'maestro-user-selfwarn' );
+		warn.hidden = true;
+		group.appendChild( warn );
+
+		function say( text ) {
+			setText( status, text );
+			status.hidden = ! text;
+		}
+
+		function refreshSelfWarning() {
+			var isSelf = false;
+			getSet().forEach( function ( t ) {
+				if ( window.maestroLogic.isSelfTarget( t.id, D.userId ) ) { isSelf = true; }
+			} );
+			setText( warn, isSelf ? ( opts.selfWarning || I.userSelfWarning ) : '' );
+			warn.hidden = ! isSelf;
+		}
+
+		function afterChange() {
+			renderChips();
+			refreshSelfWarning();
+			if ( opts.onChange ) { opts.onChange(); }
+		}
+
+		function renderChips() {
+			chips.textContent = '';
+			getSet().forEach( function ( target ) {
+				var li = el( 'li', 'maestro-user-chip' );
+				li.appendChild( document.createTextNode( target.name ) );
+
+				var rm = el( 'button', 'maestro-user-chip-remove' );
+				rm.type = 'button';
+				rm.textContent = '×';
+				// The visible label is a bare glyph, so the accessible name has
+				// to carry WHO is being removed — otherwise a screen-reader user
+				// hears a list of identical "remove" buttons.
+				rm.setAttribute( 'aria-label', I.userRemove.replace( '%s', target.name ) );
+				rm.addEventListener( 'click', function ( e ) {
+					// MUST stop propagation. placePopover()'s outside-click
+					// handler closes the popover when the clicked node is not
+					// inside it — and re-rendering the chips below detaches
+					// THIS button before that handler runs, so the click would
+					// read as "outside" and close the whole popover.
+					e.stopPropagation();
+					setSet( window.maestroLogic.removeUserTarget( getSet(), target.id ) );
+					afterChange();
+					focusDialogControl( search.closest( '.maestro-popover' ), search );
+				} );
+				li.appendChild( rm );
+				chips.appendChild( li );
+			} );
+		}
+
+		function atLimit() {
+			return getSet().length >= max;
+		}
+
+		function pick( user ) {
+			// Stop AT the server's cap rather than letting Config::sanitize()
+			// truncate silently: without this the editor reports a successful
+			// autosave and the extra targets vanish on the next reload, which
+			// contradicts the round-trip guarantee the popover implies.
+			if ( atLimit() ) {
+				results.hidden = true;
+				results.textContent = '';
+				say( limitMsg() );
+				return;
+			}
+			setSet( window.maestroLogic.addUserTarget( getSet(), user ) );
+			results.hidden = true;
+			results.textContent = '';
+			search.value = '';
+			say( atLimit() ? limitMsg() : '' );
+			afterChange();
+			focusDialogControl( search.closest( '.maestro-popover' ), search );
+		}
+
+		function renderResults( users ) {
+			results.textContent = '';
+			var shown = users.filter( function ( u ) {
+				return ! window.maestroLogic.isUserTargeted( getSet(), u.id );
+			} );
+			if ( ! shown.length ) {
+				results.hidden = true;
+				say( I.userSearchNone );
+				return;
+			}
+			shown.forEach( function ( u ) {
+				var li  = el( 'li' );
+				var btn = el( 'button', 'maestro-user-result' );
+				btn.type = 'button';
+				setText( btn, u.name );
+				// Same detach-before-outside-click hazard as the chip remove
+				// button above: pick() empties this list synchronously.
+				btn.addEventListener( 'click', function ( e ) {
+					e.stopPropagation();
+					pick( u );
+				} );
+				li.appendChild( btn );
+				results.appendChild( li );
+			} );
+			results.hidden = false;
+			say( '' );
+		}
+
+		var timer    = null;
+		var inflight = null;
+
+		search.addEventListener( 'input', function () {
+			var q = search.value.trim();
+			if ( timer ) { window.clearTimeout( timer ); }
+
+			// Say so before the round trip rather than after a pointless one.
+			if ( atLimit() ) {
+				results.hidden = true;
+				results.textContent = '';
+				say( limitMsg() );
+				return;
+			}
+
+			// Abort any in-flight request. Without this a fast typist can get
+			// results for a stale prefix whenever an earlier response lands
+			// after a later one.
+			if ( inflight ) { inflight.abort(); inflight = null; }
+
+			if ( q.length < 2 ) {
+				results.hidden = true;
+				results.textContent = '';
+				say( '' );
+				return;
+			}
+
+			timer = window.setTimeout( function () {
+				var ctrl = ( typeof AbortController !== 'undefined' ) ? new AbortController() : null;
+				inflight = ctrl;
+				// On a site with plain permalinks rest_url() already carries a
+				// query string (index.php?rest_route=/wp/v2/users), so the
+				// separator has to be chosen, not assumed — appending a second
+				// "?" silently 404s the search on exactly those sites.
+				var sep = ( D.usersUrl.indexOf( '?' ) === -1 ) ? '?' : '&';
+				// Exclude already-chosen people SERVER-side. Filtering them
+				// out of a 10-row page after the fact means that when the
+				// first ten matches for a common name are all already chips,
+				// the picker reports "no matching people" while valid targets
+				// sit on page two, unreachable without guessing a narrower query.
+				var chosen = window.maestroLogic.userTargetIds( getSet() );
+				var exclude = chosen.length ? '&exclude=' + chosen.join( ',' ) : '';
+				window.fetch(
+					D.usersUrl + sep + 'per_page=10' + exclude + '&search=' + encodeURIComponent( q ),
+					{
+						credentials: 'same-origin',
+						headers: { 'X-WP-Nonce': D.nonce },
+						signal: ctrl ? ctrl.signal : undefined
+					}
+				).then( function ( r ) {
+					if ( ! r.ok ) { throw new Error( 'search failed' ); }
+					return r.json();
+				} ).then( function ( json ) {
+					inflight = null;
+					renderResults( json.map( function ( u ) {
+						return { id: u.id, name: u.name };
+					} ) );
+				} ).catch( function ( err ) {
+					if ( err && err.name === 'AbortError' ) { return; }
+					inflight = null;
+					results.hidden = true;
+					// An explicit failure message: a picker that silently shows
+					// nothing is indistinguishable from a broken one.
+					say( I.userSearchError );
+				} );
+			}, 250 );
+		} );
+
+		renderChips();
+		refreshSelfWarning();
+		return { el: group, refresh: renderChips };
 	}
 
 	/* ---------- per-item reset -------------------------------------------- */
@@ -1849,6 +2789,10 @@
 		// state, so Reset Item clears both user axes to the sparse empty list.
 		m.hiddenUsers      = [];
 		m.childHiddenUsers = [];
+		// Phase 27: unassigns the item from every profile; the profiles
+		// themselves, and their members, are untouched.
+		m.hiddenProfiles      = [];
+		m.childHiddenProfiles = [];
 
 		var li = liForKey( selectedKey );
 		if ( li ) { li.classList.remove( 'maestro-has-hidden' ); }
@@ -1867,35 +2811,217 @@
 
 	/* ---------- popover placement ----------------------------------------- */
 
-	function placePopover( pop, anchorBtn ) {
-		document.body.appendChild( pop );
-		var r = anchorBtn.getBoundingClientRect();
-		// Toolbar lives at the bottom — prefer placing the popover above the
-		// anchor so it doesn't overflow off-screen.
-		var top = window.scrollY + r.top - pop.offsetHeight - 6;
-		if ( top < window.scrollY + 8 ) {
-			top = window.scrollY + r.bottom + 4;
-		}
-		pop.style.top  = top + 'px';
-		pop.style.left = ( window.scrollX + r.left ) + 'px';
+	function isPhoneViewport() {
+		return window.innerWidth <= 782 || ( window.innerWidth < 961 && window.innerHeight <= 500 );
+	}
 
-		setTimeout( function () {
-			document.addEventListener( 'click', function handler( e ) {
-				if ( ! pop.contains( e.target ) && e.target !== anchorBtn ) {
-					pop.remove();
-					document.removeEventListener( 'click', handler );
-					// Phase 25 (M3): return focus to the anchor, mirroring what the
-					// Escape handler already does. Without this, dismissing by
-					// clicking away drops focus to <body> and a keyboard user has to
-					// tab back from the top of the document — WCAG 2.4.3, and an
-					// inconsistency INSIDE one component, which is the kind users
-					// experience as the thing being broken rather than merely spare.
-					if ( anchorBtn && document.contains( anchorBtn ) ) {
-						anchorBtn.focus();
-					}
-				}
+	function placePopover( pop, anchorBtn ) {
+		if ( tour && tour.active ) { endTour(); }
+		pop.maestroAnchor = anchorBtn;
+		anchorBtn.setAttribute( 'aria-expanded', 'true' );
+		if ( isPhoneViewport() ) {
+			return placeMobilePopover( pop, anchorBtn );
+		}
+		// Core treats clicks and Tab outside #adminmenuwrap as dismissal of
+		// the responsive menu. Settings belongs to that menu, like its toolbar.
+		var responsiveParent = anchorBtn.closest( '#adminmenuwrap' );
+		( responsiveParent || document.body ).appendChild( pop );
+		if ( responsiveParent ) { pop.style.position = 'fixed'; }
+
+		function position() {
+			var scrollY = responsiveParent ? 0 : window.scrollY;
+			var scrollX = responsiveParent ? 0 : window.scrollX;
+			var r = anchorBtn.getBoundingClientRect();
+			var roomAbove = Math.floor( r.top - 14 );
+			if ( pop.offsetHeight > roomAbove && roomAbove > window.innerHeight - r.bottom ) {
+				pop.style.boxSizing = 'border-box';
+				pop.style.maxHeight = roomAbove + 'px';
+				pop.style.overflowY = 'auto';
+			}
+			// Toolbar lives at the bottom — prefer placing the popover above the
+			// anchor so it doesn't overflow off-screen.
+			var top = scrollY + r.top - pop.offsetHeight - 6;
+			if ( top < scrollY + 8 ) {
+				top = scrollY + r.bottom + 4;
+			}
+			pop.style.top  = top + 'px';
+			// Anchored at its left edge, but never past the viewport's right edge:
+			// a control in the toolbar's right zone would otherwise push the dialog
+			// off-screen and scroll the whole page sideways.
+			var left = Math.min( r.left, document.documentElement.clientWidth - pop.offsetWidth - 8 );
+			pop.style.left = ( scrollX + Math.max( 8, left ) ) + 'px';
+		}
+		position();
+
+		// The Visibility popover and the profiles dialog change height while
+		// open (search results, chips, a profile added or deleted). Anchored by
+		// its top, a dialog above the toolbar grew DOWN past the viewport, and
+		// focusing a control in the overflow then scrolled the page (Phase 27,
+		// measured at 1280x720). Re-anchor on resize so it grows upward instead.
+		// Other popovers keep a fixed place, so filtering icons does not move
+		// the grid under the pointer.
+		var ro;
+		var grows = pop.classList.contains( 'maestro-vis-popover' ) || pop.classList.contains( 'maestro-profiles-popover' );
+		if ( grows && window.ResizeObserver ) {
+			ro = new window.ResizeObserver( function () {
+				if ( ! document.contains( pop ) ) { ro.disconnect(); return; }
+				position();
 			} );
+			ro.observe( pop );
+		}
+
+		function outside( e ) {
+			if ( ! pop.contains( e.target ) && ! anchorBtn.contains( e.target ) ) {
+				removePopover( pop );
+				if ( document.contains( anchorBtn ) ) { anchorBtn.focus(); }
+			}
+		}
+		var outsideTimer = setTimeout( function () {
+			if ( document.contains( pop ) ) { document.addEventListener( 'click', outside ); }
 		}, 0 );
+		function cleanup() {
+			clearTimeout( outsideTimer );
+			document.removeEventListener( 'click', outside );
+			window.removeEventListener( 'resize', resize );
+			if ( ro ) { ro.disconnect(); }
+			pop.maestroCleanup = null;
+		}
+		function resize() {
+			if ( window.innerWidth < 961 && pop.classList.contains( 'maestro-settings-popover' ) && ! pop.classList.contains( 'maestro-profiles-popover' ) && ! pop.classList.contains( 'maestro-preview-popover' ) ) {
+				removePopover( pop );
+				var help = document.querySelector( '.maestro-tour-help' );
+				if ( help ) { help.focus(); }
+			} else if ( isPhoneViewport() ) {
+				cleanup();
+				placeMobilePopover( pop, anchorBtn );
+			} else {
+				position();
+			}
+		}
+		pop.maestroCleanup = cleanup;
+		window.addEventListener( 'resize', resize );
+		return position;
+	}
+
+	// Phone dialogs use a scrollable sheet and explicit dismissal. All controls
+	// stay within core's responsive-menu subtree, including detached click targets.
+	function placeMobilePopover( pop, anchorBtn ) {
+		var previousFocus = document.activeElement;
+		forceResponsiveOpen();
+		var parent = anchorBtn.closest( '#adminmenuwrap' ) || document.body;
+		var content = el( 'div', 'maestro-mobile-body' );
+		var actions = pop.querySelector( '.maestro-settings-actions' );
+		if ( actions && ! actions.children.length ) { actions.remove(); actions = null; }
+		var header = el( 'div', 'maestro-mobile-header' );
+		var title = pop.querySelector( '.maestro-settings-title' );
+		if ( ! title ) {
+			title = el( 'h2', 'maestro-settings-title', pop.getAttribute( 'aria-label' ) || '' );
+		}
+		header.appendChild( title );
+		var closeButton = pop.querySelector( '.maestro-dialog-close' );
+		if ( ! closeButton ) {
+			closeButton = el( 'button' );
+			closeButton.type = 'button';
+			addDialogClose( pop, closeButton );
+			closeButton.addEventListener( 'click', close );
+		}
+		header.appendChild( closeButton );
+		while ( pop.firstChild ) { content.appendChild( pop.firstChild ); }
+		pop.appendChild( header );
+		pop.appendChild( content );
+		pop.classList.add( 'maestro-mobile-sheet' );
+		parent.appendChild( pop );
+		var oldBodyOverflow = document.body.style.overflow;
+		var oldRootOverflow = document.documentElement.style.overflow;
+		document.body.style.overflow = 'hidden';
+		document.documentElement.style.overflow = 'hidden';
+		var viewport = window.visualViewport;
+		var frame;
+
+		function close() {
+			closePopovers();
+			anchorBtn.focus( { preventScroll: true } );
+		}
+		function position() {
+			if ( ! document.contains( pop ) ) { return; }
+			var parentNow = anchorBtn.closest( '#adminmenuwrap' ) || document.body;
+			if ( pop.parentNode !== parentNow ) {
+				// Moving the node drops focus to the page, and with it Escape and Tab.
+				var held = pop.contains( document.activeElement ) ? document.activeElement : null;
+				parentNow.appendChild( pop );
+				if ( held ) { held.focus( { preventScroll: true } ); }
+			}
+			forceResponsiveOpen();
+			var v = window.visualViewport;
+			pop.style.left = ( ( v ? v.offsetLeft : 0 ) + 8 ) + 'px';
+			var bar = document.getElementById( 'wpadminbar' );
+			var top = Math.max( ( v ? v.offsetTop : 0 ) + 8, bar ? bar.getBoundingClientRect().bottom + 8 : 8 );
+			var bottom = ( v ? v.offsetTop + v.height : window.innerHeight ) - 8;
+			// Keep the other tool buttons available even when this is a long sheet.
+			var toolbar = document.querySelector( '.maestro-toolbar' );
+			if ( toolbar ) { bottom = Math.min( bottom, toolbar.getBoundingClientRect().top - 8 ); }
+			pop.style.top = top + 'px';
+			pop.style.width = Math.max( 0, ( v ? v.width : window.innerWidth ) - 16 ) + 'px';
+			pop.style.height = 'auto';
+			pop.style.maxHeight = Math.max( 0, bottom - top ) + 'px';
+			cancelAnimationFrame( frame );
+			frame = requestAnimationFrame( function () {
+				var focused = document.activeElement;
+				if ( content.contains( focused ) ) { focused.scrollIntoView( { block: 'nearest' } ); }
+			} );
+		}
+		function outside( e ) {
+			if ( ! pop.contains( e.target ) ) {
+				// Tool buttons replace this dialog through their own click handler.
+				// Other page controls remain inert while the phone sheet is open.
+				if ( e.target.closest( '.maestro-toolbar [aria-haspopup="dialog"]:not(:disabled)' ) ) { return; }
+				e.preventDefault();
+				e.stopPropagation();
+			}
+		}
+		// A result/chip/button can remove itself before core's document handler
+		// runs. Stop bubbling while the event still passes through the sheet.
+		pop.addEventListener( 'click', function ( e ) { e.stopPropagation(); } );
+		pop.addEventListener( 'keydown', function ( e ) {
+			if ( e.key === 'Escape' ) {
+				e.preventDefault(); e.stopImmediatePropagation(); return;
+			}
+			if ( e.key !== 'Tab' ) { return; }
+			e.stopImmediatePropagation();
+			var controls = Array.prototype.filter.call( pop.querySelectorAll( 'input, button, select, [tabindex]' ), function ( n ) {
+				return ! n.disabled && n.tabIndex >= 0 && n.getClientRects().length;
+			} );
+			if ( ! controls.length ) { return; }
+			var first = controls[ 0 ], last = controls[ controls.length - 1 ];
+			if ( e.shiftKey && document.activeElement === first ) { e.preventDefault(); last.focus(); }
+			else if ( ! e.shiftKey && document.activeElement === last ) { e.preventDefault(); first.focus(); }
+		}, true );
+		pop.addEventListener( 'keyup', function ( e ) {
+			if ( e.key === 'Tab' ) { e.stopImmediatePropagation(); }
+			if ( e.key === 'Escape' ) { e.preventDefault(); e.stopImmediatePropagation(); close(); }
+		}, true );
+		pop.addEventListener( 'focusin', position );
+		document.addEventListener( 'click', outside, true );
+		window.addEventListener( 'resize', position );
+		if ( viewport ) {
+			viewport.addEventListener( 'resize', position );
+			viewport.addEventListener( 'scroll', position );
+		}
+		pop.maestroCleanup = function () {
+			cancelAnimationFrame( frame );
+			document.removeEventListener( 'click', outside, true );
+			window.removeEventListener( 'resize', position );
+			if ( viewport ) {
+				viewport.removeEventListener( 'resize', position );
+				viewport.removeEventListener( 'scroll', position );
+			}
+			document.body.style.overflow = oldBodyOverflow;
+			document.documentElement.style.overflow = oldRootOverflow;
+			pop.maestroCleanup = null;
+		};
+		position();
+		if ( content.contains( previousFocus ) ) { previousFocus.focus( { preventScroll: true } ); }
+		return position;
 	}
 
 	/* ---------- sortable --------------------------------------------------- */
@@ -1939,6 +3065,9 @@
 		var topLis = topRows();
 
 		var added = [];
+		// Phase 27: each rendered item's profile axes, in menu order, folded
+		// into the profiles map below.
+		var assignments = [];
 
 		topLis.forEach( function ( li ) {
 			var slug = li.dataset.maestroSlug;
@@ -1970,6 +3099,9 @@
 			if ( diff.fields.indexOf( 'hiddenUsers' ) !== -1 )      { entry.hidden_users = window.maestroLogic.userTargetIds( m.hiddenUsers ); }
 			if ( diff.fields.indexOf( 'childHiddenUsers' ) !== -1 ) { entry.child_hidden_users = window.maestroLogic.userTargetIds( m.childHiddenUsers ); }
 			if ( diff.modified )                                     { cfg.items[ slug ] = entry; }
+			// The profile axes never ride on the item: the map is their only
+			// source, and Config::sanitize() compiles it back onto the items.
+			assignments.push( { key: slug, own: m.hiddenProfiles, child: m.childHiddenProfiles } );
 
 			var subLis = li.querySelectorAll( '.wp-submenu > li.maestro-subitem[data-maestro-slug]' );
 			if ( subLis.length ) {
@@ -1996,6 +3128,7 @@
 					if ( sdiff.fields.indexOf( 'hiddenRoles' ) !== -1 ) { se.hidden_roles = sm.hiddenRoles; }
 					if ( sdiff.fields.indexOf( 'hiddenUsers' ) !== -1 ) { se.hidden_users = window.maestroLogic.userTargetIds( sm.hiddenUsers ); }
 					if ( sdiff.modified )                                { cfg.items[ skey ] = se; }
+					assignments.push( { key: skey, own: sm.hiddenProfiles } );
 				} );
 			}
 		} );
@@ -2017,19 +3150,46 @@
 		// Sparse, like items: the keys appear only when there is something to say.
 		if ( carried.added.length ) { cfg.separators = carried.added; }
 		if ( removedSeparators.length ) { cfg.removed_separators = removedSeparators.slice(); }
+		// The save is full-replace and nothing in the menu DOM holds the width,
+		// so it rides along on every save or any edit would erase it (28-02).
+		if ( menuWidth ) { cfg.menu_width = menuWidth; }
+
+		// Only an editor who can see the profiles sends them. Without the key
+		// the server keeps the stored map, which is also what it does for a
+		// saver without `list_users` whatever they send. An empty map, by
+		// contrast, deletes every profile, so it is sent only when that is
+		// what the editor did.
+		if ( D.canPickUsers ) {
+			// A model row with no <li> (another plugin rewrote the sidebar after
+			// it was printed) was not walked above, but its axes are still
+			// current. Then the stored hides of items that are not rendered at
+			// all (profileCarry, matched by normalized key server-side).
+			var walked = Object.create( null );
+			assignments.forEach( function ( a ) { walked[ a.key ] = true; } );
+			Object.keys( model ).forEach( function ( key ) {
+				var m = model[ key ];
+				if ( walked[ key ] || m.isSeparator ) { return; }
+				assignments.push( { key: key, own: m.hiddenProfiles, child: m.isSub ? [] : m.childHiddenProfiles } );
+			} );
+			cfg.profiles = window.maestroLogic.buildProfilesPayload(
+				profiles,
+				window.maestroLogic.carryProfileHides( assignments, profileCarry )
+			);
+		}
 
 		return cfg;
 	}
 
 	function setStatus( state ) {
 		if ( ! statusEl ) { return; }
-		// Class change drives the visible ::before glyph; the word goes into the
-		// SR-only child (not statusEl.textContent, which would wipe that child and
-		// render the word visibly). The live region still announces the change.
+		// Preserve the visible text child and its live-region announcements while
+		// the state class supplies the spinner, success or error glyph.
+		// Rebuilding className also clears maestro-status-dismissed.
 		statusEl.className = 'maestro-status maestro-status-' + state;
+		if ( statusDismiss ) { statusDismiss.hidden = state !== 'error'; }
 		var label = window.maestroLogic.modeStatusLabel( state, I );
 		var textEl = statusEl.querySelector( '.maestro-status-text' );
-		if ( textEl ) { textEl.textContent = label; }
+		if ( textEl ) { setText( textEl, label ); }
 		statusEl.setAttribute( 'title', label ); // hover hint reflects state ('' at idle)
 		if ( state === 'saved' || state === 'error' ) {
 			speak( label );
@@ -2093,6 +3253,7 @@
 			savePending = false;
 			return doAutosave(); // captures edits made while the last POST was in flight
 		}
+		lastSaveOk = ok;
 		setStatus( ok ? 'saved' : 'error' );
 		inFlight = null;
 		// The "Saved" tile is transient — fade it back to idle so the toolbar
@@ -2108,6 +3269,190 @@
 			}, 2000 );
 		}
 		return null;
+	}
+
+	/*
+	 * Read-only role preview (Phase 30, ROLE-03; 30-CONTEXT.md). A labelled
+	 * native select and an explicit Preview button: choosing a role does
+	 * nothing until the button is pressed. The preview opens on the Dashboard
+	 * (see class-preview.php for why), and only once every pending save has
+	 * landed, so what is previewed is what is stored. A failed save keeps the
+	 * user here with the error rather than previewing stale rules.
+	 */
+	function buildPreviewPicker() {
+		var P = D.preview;
+		if ( ! P ) { return null; }
+		var wrap = el( 'div', 'maestro-preview-picker' );
+
+		// A single toolbar button opens the picker on desktop and phones.
+		var toggle = el( 'button', 'button maestro-preview-toggle' );
+		toggle.type = 'button';
+		toggle.setAttribute( 'aria-haspopup', 'dialog' );
+		iconButton( toggle, 'dashicons-welcome-view-site', I.previewAs );
+		toggle.addEventListener( 'click', function () { openPreviewDialog( toggle ); } );
+		wrap.appendChild( toggle );
+		return wrap;
+	}
+
+	// Autosaved dialogs close without committing or cancelling changes.
+	function addDialogClose( pop, button ) {
+		button.className = 'button-link maestro-dialog-close';
+		setCloseGlyph( button );
+		button.setAttribute( 'aria-label', I.closeDialog );
+		button.title = I.closeDialog;
+		pop.appendChild( button );
+	}
+
+	// Focusing a text field from a tap opens the software keyboard, so touch
+	// opens a dialog on its Close control. Keyboard and mouse keep the field.
+	function focusDialogControl( pop, control ) {
+		var target = control;
+		if ( pop && ( isPhoneViewport() || touchPointer() ) ) {
+			// Desktop Icons and Visibility have no Close, so the dialog itself
+			// takes focus there; Tab still reaches every control inside it.
+			target = pop.querySelector( '.maestro-dialog-close' );
+			if ( ! target ) {
+				pop.tabIndex = -1;
+				target = pop;
+				pop.addEventListener( 'keydown', wrapFromDialog );
+			}
+		}
+		if ( target ) { target.focus( { preventScroll: true } ); }
+	}
+
+	// The dialogs' own Tab traps wrap from their first control, not from the
+	// container, so Shift+Tab from a focused container goes to the last one.
+	function wrapFromDialog( e ) {
+		if ( e.key !== 'Tab' || ! e.shiftKey || document.activeElement !== e.currentTarget ) { return; }
+		var controls = Array.prototype.filter.call( e.currentTarget.querySelectorAll( 'input, button, select, [tabindex]:not([tabindex="-1"])' ), function ( n ) {
+			return ! n.disabled && n.getClientRects().length;
+		} );
+		if ( ! controls.length ) { return; }
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		controls[ controls.length - 1 ].focus();
+	}
+
+	// Touch can come from a tablet or touch laptop as well as a phone.
+	var lastPointerType = '';
+	document.addEventListener( 'pointerdown', function ( e ) {
+		lastPointerType = e.pointerType;
+		document.documentElement.classList.add( 'maestro-pointer-input' );
+	}, true );
+	document.addEventListener( 'keydown', function () {
+		lastPointerType = '';
+		document.documentElement.classList.remove( 'maestro-pointer-input' );
+	}, true );
+	function touchPointer() {
+		return lastPointerType === 'touch' || lastPointerType === 'pen';
+	}
+
+	function setCloseGlyph( button ) {
+		button.textContent = '';
+		var glyph = el( 'span', 'dashicons dashicons-no-alt' );
+		glyph.setAttribute( 'aria-hidden', 'true' );
+		button.appendChild( glyph );
+	}
+
+	/*
+	 * The picker itself, built into `host`: a labelled native select and an
+	 * explicit Preview button, or the super-admin explanation in their place.
+	 */
+	function previewControls( host, id ) {
+		var P = D.preview;
+		if ( ! P.available ) {
+			host.appendChild( el( 'span', 'maestro-preview-unavailable', I.previewUnavailable ) );
+			return null;
+		}
+
+		var label = el( 'label', 'maestro-preview-label screen-reader-text', I.previewAs );
+		label.setAttribute( 'for', id );
+		var select = el( 'select', 'maestro-preview-select' );
+		select.id = id;
+		Object.keys( P.roles || {} ).forEach( function ( key ) {
+			var opt = el( 'option', '', P.roles[ key ] );
+			opt.value = key;
+			select.appendChild( opt );
+		} );
+		var go = el( 'button', 'button maestro-preview-btn', I.previewBtn );
+		go.type = 'button';
+		go.addEventListener( 'click', function () {
+			if ( ! select.value ) { return; }
+			go.disabled = true;
+			waitForSaveIdle().then( function () {
+				if ( ! lastSaveOk ) {
+					go.disabled = false;
+					setStatus( 'error' );
+					go.title = I.previewSaveFailed;
+					speak( I.previewSaveFailed, 'assertive' );
+					return;
+				}
+				var url = P.url +
+					( P.url.indexOf( '?' ) === -1 ? '?' : '&' ) +
+					'maestro_preview=' + encodeURIComponent( select.value ) +
+					'&maestro_preview_nonce=' + encodeURIComponent( P.nonce );
+				window.location.assign( url );
+			} );
+		} );
+
+		host.appendChild( label );
+		host.appendChild( select );
+		host.appendChild( go );
+		return select;
+	}
+
+	// A desktop popover, promoted to the scrollable sheet at phone widths.
+	function openPreviewDialog( anchorBtn ) {
+		closePopovers();
+		var pop = el( 'div', 'maestro-popover maestro-settings-popover maestro-preview-popover' );
+		pop.setAttribute( 'role', 'dialog' );
+		pop.setAttribute( 'aria-modal', 'true' );
+		pop.setAttribute( 'aria-labelledby', 'maestro-preview-title' );
+		var title = el( 'h2', 'maestro-settings-title', I.previewAs );
+		title.id = 'maestro-preview-title';
+		pop.appendChild( title );
+
+		var body = el( 'div', 'maestro-preview-dialog-row' );
+		var select = previewControls( body, 'maestro-preview-select-dialog' );
+		pop.appendChild( body );
+
+		var done = el( 'button', 'button button-primary maestro-settings-done', I.tourDone );
+		done.type = 'button';
+		addDialogClose( pop, done );
+
+		function close() {
+			closePopovers();
+			anchorBtn.focus();
+		}
+		done.addEventListener( 'click', close );
+		pop.addEventListener( 'keydown', function ( e ) {
+			if ( e.key === 'Escape' ) {
+				e.preventDefault();
+				e.stopPropagation();
+			}
+			if ( e.key === 'Tab' ) {
+				var buttons = pop.querySelectorAll( 'select, button:not([disabled])' );
+				var first = buttons[ 0 ];
+				var last = buttons[ buttons.length - 1 ];
+				if ( e.shiftKey && document.activeElement === first ) {
+					e.preventDefault();
+					last.focus();
+				} else if ( ! e.shiftKey && document.activeElement === last ) {
+					e.preventDefault();
+					first.focus();
+				}
+			}
+		} );
+		pop.addEventListener( 'keyup', function ( e ) {
+			if ( e.key === 'Tab' ) { e.stopPropagation(); }
+			if ( e.key === 'Escape' ) {
+				e.stopPropagation();
+				close();
+			}
+		} );
+
+		placePopover( pop, anchorBtn );
+		focusDialogControl( pop, select || done );
 	}
 
 	function waitForSaveIdle() {
@@ -2172,26 +3517,71 @@
 		}
 	}
 
+	// The anchor only if it is rendered: a control can exist yet be hidden
+	// (the width handle below 961px, the separator buttons on a submenu
+	// item), and pointing a coachmark at nothing is worse than skipping it.
+	function tourShown( node ) {
+		return node && node.getClientRects().length ? node : null;
+	}
+
+	/*
+	 * Where the coachmark is mounted. At narrow widths it joins the toolbar
+	 * inside #adminmenuwrap, for the toolbar's own reason (buildToolbar()):
+	 * core closes the responsive menu on any click outside the hamburger and
+	 * #adminmenuwrap. On <body>, the first tap on Next closed the menu, which
+	 * took the toolbar with it, so every control step after that found its
+	 * anchor unrendered and was skipped (1, 2, then straight to Exit). The box
+	 * is position:fixed, so the parent does not move it.
+	 */
+	function tourHost() {
+		var menuWrap = document.getElementById( 'adminmenuwrap' );
+		var hamburger = document.getElementById( 'wp-admin-bar-menu-toggle' );
+		return menuWrap && hamburger && hamburger.offsetParent !== null ? menuWrap : document.body;
+	}
+
 	function tourSteps() {
-		// Steps 2–4 reference the controls panel / move buttons, which only exist
-		// once an item is selected — so those steps select the first item first.
+		// One step per editing control, in toolbar order, so every glyph the
+		// editor shows has been named once. The panel steps reference controls
+		// that only exist once an item is selected — so they select the first
+		// item first. A step whose control is not on screen is skipped.
 		return [
 			{ text: I.tourStep1, placement: 'right', anchor: firstMenuItem },
-			{ text: I.tourStep2, placement: 'top', before: tourSelectFirst, anchor: function () { return panel.rename; } },
-			{ text: I.tourStep3, placement: 'top', before: tourSelectFirst, anchor: function () { return document.querySelector( '.maestro-move-up' ); } },
-			{ text: I.tourStep4, placement: 'top', anchor: function () { return document.querySelector( '.maestro-reset-all' ); } },
-			// Step 5 anchors to the WP Toolbar (admin-bar) "Exit Menu Editor"
-			// toggle — the single entry/exit (UX-09) — not a bottom-toolbar
-			// control. positionTour's 'top' placement falls back to below the
-			// anchor when there's no room above, which is always the case this
-			// near the top of the viewport.
+			{ text: I.tourStep2, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.rename ); } },
+			{ text: I.tourStep3, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.moveUp ); } },
+			{ text: I.tourStepIcon, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.iconBtn ); } },
+			{ text: I.tourStepVisibility, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.visBtn ); } },
+			{ text: I.tourStepResetItem, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.resetBtn ); } },
+			{ text: I.tourStepSeparator, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.addSepBtn ); } },
+			// The edge handle and the Settings gear only render at 961px and
+			// wider (maestro.css): the width they set does not apply below it.
+			{ text: I.tourStepWidth, placement: 'right', byViewport: true, anchor: function () { return tourShown( widthHandle ); } },
+			{ text: I.tourStepProfiles, placement: 'top', anchor: function () { return tourShown( profilesBtn ); } },
+			// Role preview (Phase 30) sits between the groups and Settings.
+			{ text: I.tourStepPreview, placement: 'top', anchor: function () { return tourShown( document.querySelector( '.maestro-preview-picker' ) ); } },
+			{ text: I.tourStepSettings, placement: 'top', byViewport: true, anchor: function () { return tourShown( document.querySelector( '.maestro-settings-btn' ) ); } },
+			{ text: I.tourStepHelp, placement: 'top', anchor: function () { return tourShown( document.querySelector( '.maestro-tour-help' ) ); } },
+			{ text: I.tourStep4, placement: 'top', anchor: function () { return tourShown( document.querySelector( '.maestro-reset-all' ) ); } },
+			// The last step anchors to the WP Toolbar (admin-bar) "Exit Menu
+			// Editor" toggle — the single entry/exit (UX-09) — not a
+			// bottom-toolbar control. positionTour's 'top' placement falls back
+			// to below the anchor when there's no room above, which is always
+			// the case this near the top of the viewport.
 			{ text: I.tourStep5, placement: 'top', anchor: function () { return document.getElementById( 'wp-admin-bar-maestro-toggle' ); } },
 		];
 	}
 
 	function startTour() {
 		if ( tour.active ) { return; }
-		tour.steps = tourSteps();
+		closePopovers();
+		var help = document.querySelector( '.maestro-tour-help' );
+		if ( help ) { help.setAttribute( 'aria-expanded', 'true' ); }
+		// A step the viewport hides (byViewport) is dropped before the tour
+		// starts, so "3 of 11" counts only what will be shown rather than
+		// jumping from 7 to 9 on a phone. A panel control hidden only for the
+		// selected item cannot be known yet, so renderTourStep still skips it.
+		tour.steps = tourSteps().filter( function ( step ) {
+			return ! step.byViewport || step.anchor();
+		} );
 		tour.active = true;
 		tour.idx = 0;
 		tour.lastFocus = document.activeElement;
@@ -2204,6 +3594,8 @@
 	}
 
 	function endTour() {
+		var help = document.querySelector( '.maestro-tour-help' );
+		if ( help ) { help.setAttribute( 'aria-expanded', 'false' ); }
 		tour.active = false;
 		if ( tour.root ) { tour.root.remove(); tour.root = null; }
 		document.removeEventListener( 'keydown', onTourKeydown, true );
@@ -2260,7 +3652,8 @@
 		}
 	}
 
-	function renderTourStep() {
+	function renderTourStep( direction ) {
+		direction = direction === -1 ? -1 : 1;
 		// Suppress the focus-containment redirect while we tear down/rebuild the
 		// tooltip and run step.before() (which may select an item / move focus).
 		tour.rendering = true;
@@ -2269,11 +3662,12 @@
 
 		var anchor = step.anchor();
 		// A missing anchor (unusual menu / hidden control) — skip ahead gracefully
-		// rather than dead-ending the tour.
+		// in the navigation direction rather than sending Back forward again.
 		if ( ! anchor ) {
-			if ( tour.idx < tour.steps.length - 1 ) {
-				tour.idx++;
-				renderTourStep();
+			var nextIdx = tour.idx + direction;
+			if ( nextIdx >= 0 && nextIdx < tour.steps.length ) {
+				tour.idx = nextIdx;
+				renderTourStep( direction );
 			} else {
 				endTour();
 			}
@@ -2298,7 +3692,7 @@
 		/* The card body holds the pointer content (progress + text); controls
 		 * live in a footer band below, mirroring wp-pointer-content /
 		 * wp-pointer-buttons. Grouping is presentational only — the same
-		 * progress/text/Skip/Back/Next nodes and classes as before. */
+		 * progress/text/Back/Next nodes and a header Close tour control. */
 		var content = el( 'div', 'maestro-tour-content' );
 
 		var progress = el(
@@ -2311,8 +3705,11 @@
 		var isLast = tour.idx === tour.steps.length - 1;
 		var controls = el( 'div', 'maestro-tour-controls' );
 
-		var skip = el( 'button', 'button-link maestro-tour-skip', I.tourSkip );
+		var skip = el( 'button', 'button-link maestro-tour-skip maestro-dialog-close' );
+		setCloseGlyph( skip );
 		skip.type = 'button';
+		skip.setAttribute( 'aria-label', I.closeTour );
+		skip.title = I.closeTour;
 		skip.addEventListener( 'click', endTour );
 
 		var back = el( 'button', 'button maestro-tour-back', I.tourBack );
@@ -2321,7 +3718,7 @@
 		back.addEventListener( 'click', function () {
 			if ( tour.idx > 0 ) {
 				tour.idx--;
-				renderTourStep();
+				renderTourStep( -1 );
 			}
 		} );
 
@@ -2336,7 +3733,7 @@
 			}
 		} );
 
-		controls.appendChild( skip );
+		box.appendChild( skip );
 		controls.appendChild( back );
 		controls.appendChild( next );
 		content.appendChild( progress );
@@ -2344,7 +3741,15 @@
 		box.appendChild( arrow );
 		box.appendChild( content );
 		box.appendChild( controls );
-		document.body.appendChild( box );
+		/*
+		 * Mounting inside #adminmenuwrap is not enough on its own: Next, Back,
+		 * Close and Done all remove this box before their click reaches core's
+		 * document handler, and a detached target is outside every container,
+		 * so core still closed the menu. The tour is modal, so nothing behind
+		 * it needs to hear its clicks.
+		 */
+		box.addEventListener( 'click', function ( e ) { e.stopPropagation(); } );
+		tourHost().appendChild( box );
 		tour.root = box;
 
 		positionTour( box, anchor, step.placement );

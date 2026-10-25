@@ -4,7 +4,7 @@ Donate link: https://github.com/sponsors/dknauss
 Tags: admin menu, menu editor, hide menu items, rename menu items, menu icons
 Requires at least: 6.4
 Tested up to: 7.1
-Stable tag: 1.6.0
+Stable tag: 1.9.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -13,7 +13,7 @@ Hide admin menu items per user role, rename them, reorder them, swap their icons
 
 == Description ==
 
-**Maestro lets you orchestrate the appearance of the WordPress admin menu — rename admin menu items, reorder them, change their icons, and hide admin menu items from the roles and people who don't need them.**
+Maestro lets you orchestrate the appearance of the WordPress admin menu. Rename admin menu items, reorder them, change their icons, and hide admin menu items from the roles and people who don't need them. **Do it all within the admin menu directly with no separate settings screen.**
 
 Every WordPress install accumulates menu clutter. A dozen plugins each claim a top-level slot, submenus sit in an order nobody chose, and clients meet a dashboard full of tools that aren't theirs. Maestro is how you customize the admin menu back into shape: **declutter** it for a client site, **rename** cryptic plugin labels into the words your team actually uses, **reorder** the admin menu so what you touch daily is at the top, and **hide admin menu items per user role** — or from one named person — so everyone sees only their own work.
 
@@ -21,7 +21,7 @@ Instead of a separate settings screen, Maestro turns the admin menu into somethi
 
 And it stays out of the way. Maestro adds **no autoloaded options** and does no work at all on the front end, so a menu you tidied for the dashboard costs your visitors nothing (see **Performance & footprint** below).
 
-**Try Maestro right here.** Launch a demo in [WordPress Playground](https://playground.wordpress.net/?blueprint-url=https://raw.githubusercontent.com/dknauss/Maestro/main/playground/blueprint-hosted.json) — it boots a throwaway site with the plugin active in edit mode, plus User Switching and test users (editor, author, contributor, subscriber; password `password`) so you can try per-role visibility by switching to another user's account.
+**Try Maestro right here.** Launch a demo in [WordPress Playground](https://playground.wordpress.net/?blueprint-url=https://raw.githubusercontent.com/dknauss/Maestro/main/playground/blueprint-hosted.json) — it boots a throwaway site with the plugin active in edit mode, plus User Switching with a one-click admin-bar user switcher and named test users (Adam Admin, Emma Editor, Andy Author, Carrie Contributor, Steven Subscriber; password `password`) so you can try per-role visibility by switching to another user's account.
 
 = What you can do — as a site administrator =
 
@@ -31,8 +31,10 @@ Maestro's enhancements are only activated for logged-in users with an Administra
 * **Reorder** items by dragging (top-level items among themselves, submenu items within their parent), or with the keyboard (`Alt`+`Arrow`).
 * **Group** the menu with separators: move or remove the existing ones, or add a new separator below any top-level item.
 * **Swap icons** on top-level items. The icon picker offers Dashicons and bundled Bootstrap Icons with search. It accepts any of WordPress's four native icon forms (dashicon, "none", base64 image data-URI, or an image URL).
-* **Hide** items from chosen roles — including administrators. Custom roles registered by other plugins ([User Role Editor](https://wordpress.org/plugins/user-role-editor/), [Members](https://wordpress.org/plugins/members/), etc.) appear automatically.
+* **Hide** items from chosen roles — including administrators. **All other roles** at the top of the list ticks every role except your own in one step. Custom roles registered by other plugins ([User Role Editor](https://wordpress.org/plugins/user-role-editor/), [Members](https://wordpress.org/plugins/members/), etc.) appear automatically.
 * **Hide items from specific people**, by name, when a role is the wrong unit — one person on a shared role who doesn't need a particular tool. Search for someone in the visibility popover and add them; a parent's sub-items can be hidden per person too, with the parent left visible. Like every other hide in Maestro, this is cosmetic only: the page still loads by URL for anyone authorized to see it.
+* **Hide items from a named group of people** with a visibility group — say "Reduced view" for the client's staff. Make the group once under **Visibility groups** in the editing toolbar, add people to it, then tick it in any item's visibility popover. Change who is in it later and every item it hides follows. A group is not a role: WordPress never sees it, and it grants or removes nothing. It is cosmetic only, like every hide in Maestro: the page still loads by URL for anyone authorized to see it.
+* **Widen the menu** so longer labels fit on one line. Drag the menu's edge while editing, or set an exact width under **Menu settings**. The width applies on every admin page, for everyone, on screens 961px and wider. If another plugin already sets the menu width, that plugin wins and Maestro tells you so.
 * **Reset** a single item to its WordPress default, or reset everything at once.
 
 Changes are **global** — one configuration applies to everyone. Your custom menu configuration is stored as a sparse delta (just the differences) layered over the menu WordPress builds on each load. Nothing is rebuilt or duplicated, so a reset simply removes the delta, and the original menu returns. 
@@ -72,6 +74,16 @@ bookmarking its URL. Real access is governed by each page's registered capabilit
 Everyone. Maestro stores one global configuration that applies to all users. *Visibility* is the exception: you can hide items from chosen roles, or from
 named individuals, so what each person sees can differ. The rename/reorder/icon changes themselves are global.
 
+= Can I see the menu the way an Editor would? =
+
+Yes. Press **Preview as** (the screen button in the editor toolbar), choose a
+role and press **Preview**. The Dashboard shows that role's menu, with your rules for the role
+applied, under a read-only banner with **Exit preview**. You stay signed in as
+yourself and nothing is saved. It is an approximation: rules for specific
+people or visibility groups, capabilities given to individual users, people with several
+roles, and plugins that check the user directly can differ. Network super
+admins on multisite cannot preview.
+
 = Can I hide something from just one person? =
 
 Yes. Alongside the role lists, the visibility popover has a search box for
@@ -89,6 +101,31 @@ can always get back in, because the Edit Menu control lives in the admin bar and
 no hide rule can remove it. And on a multisite network, network super admins are
 exempt from person-targeted hides (role-targeted hides still apply to them, as
 they always have).
+
+= What is a visibility group, and when should I use one instead of a role? =
+
+A visibility group is a named list of people that you can tick in any item's
+visibility popover, the way you tick a role. Create it under **Visibility groups**
+in the editing toolbar, add people with the same search box, and tick it on the
+items it should hide. Who is in it is read on every page load, so adding or
+removing someone takes effect right away on every item the group hides,
+without touching those items.
+
+**A visibility group is not access control.** It sounds more like a permission
+than a role checkbox does, so to be plain: it only removes links from those
+people's admin menu. They can still open every one of those pages by URL, and
+no capability is granted or removed. If people must not reach a page, use a
+capability manager.
+
+Use a group when a role is the wrong unit and you would otherwise add the
+same few people to many items, for example a client's staff who share the
+Editor role with your own team. If a role already matches the people you mean,
+use the role: it is simpler, and it is how WordPress itself groups people.
+
+Groups are made and edited by people who can list users (administrators, by
+default); anyone else using the editor does not see them, and their saves leave
+groups alone. On a multisite network, network super admins are exempt from
+group hides, as they are from person-targeted hides.
 
 = Can I hide items from administrators, too? =
 
@@ -122,7 +159,7 @@ their current parent.
 
 1. The inline editor — select any admin-menu item to edit it in place using the quiet, wp-admin-native toolbar and shared controls panel (rename, icon, visibility, reset). A single admin-bar toggle enters and exits edit mode — labelled "Edit Menu" when idle and "Exit Menu Editor" while editing.
 2. The icon picker: searchable Dashicons and bundled Bootstrap Icons tabs for swapping a top-level admin menu icon.
-3. Visibility — open the selector to hide an item from selected roles or from named individuals, and (on an item with children) to hide its sub-items independently while the parent stays visible. Cosmetic declutter, not access control.
+3. Visibility — open the selector to hide an item from selected roles, named individuals or visibility groups, and (on an item with children) to hide its sub-items independently while the parent stays visible. Cosmetic declutter, not access control.
 4. A renamed item showing the transient "Saved" state — the indicator auto-clears to idle once the autosave settles.
 5. Reordering a top-level menu group by dragging — a live sortable-helper shows the item in motion.
 6. Reordering a submenu item using the ▲/▼ move controls — the OS-independent, keyboard-accessible reorder path.
@@ -144,6 +181,7 @@ Maestro is built to stay out of the way:
 * **Nothing added to `alloptions` — the one that matters.** WordPress loads every *autoloaded* option into memory on every request that boots it, including front-end pages served to logged-out visitors. A menu configuration is admin-only data, so an autoloaded one is a tax on traffic that will never read it — and a bloated autoloaded bundle is a classic cause of a sluggish site. Maestro's option is explicitly non-autoloaded. **Check it on your own site:** `wp option list --autoload=on` will not list `maestro_config`.
 * **Zero extra database queries on the front end.** Not merely "light" — inert. Every hook is admin-gated, so a public page load reads nothing at all.
 * **One extra query on an admin page** — a single, *non-autoloaded* option (`maestro_config`), read once per request and cached, no matter how many parts of the plugin ask for it. With a persistent object cache (Redis / Memcached) that drops to zero. This is a deliberate trade: one query where the data is actually used, so that public traffic — the bulk of what a live site serves — pays nothing.
+* **A wider menu costs one CSS rule.** If you set a menu width, admin pages get one small inline style and no extra query. A site that never sets one gets nothing.
 * **Storage tracks your edits, not your plugin count.** Maestro stores a sparse delta: three renamed items are three renamed items, whether the site runs five plugins or fifty. A typical configuration is 5–15 KB, with a hard 1 MB ceiling.
 * **Minimal storage.** One `wp_options` row, created only when you first save a change — a fresh install stores nothing. No custom tables, no post or user meta, no transients, no cron jobs. Uninstalling deletes that single row.
 * **Measured, not asserted.** At a typical configuration size Maestro adds roughly **0.1 ms** to an admin page load; even a pathological config at the 1 MB ceiling adds about **1 ms**. Menu changes are applied in memory during the `admin_menu` pass, not through extra queries. Method and full numbers: [config size vs. page-load cost](https://github.com/dknauss/Maestro/blob/main/docs/performance/config-size-and-page-load.md).
@@ -168,6 +206,40 @@ menu grey and embedded as data-URIs; see `bin/generate-bootstrap-icons.mjs`.
 If Maestro saves you time or brings you or your clients the joy of a tidy admin menu, you can support its ongoing maintenance through [GitHub Sponsors](https://github.com/sponsors/dknauss).
 
 == Changelog ==
+
+= 1.9.0 =
+1.8.0 was never released on its own, so this release carries its changes too.
+
+* **New: preview the menu as a role.** Press **Preview as** (the screen button in the editing toolbar), choose a role and press **Preview**. The Dashboard then shows that role's menu with your rules applied, under a read-only banner with **Exit preview**. You stay signed in as yourself, nothing is saved, and anything still pending is saved before the preview opens. It is an approximation: rules for specific people or visibility groups, capabilities given to individual users, people with several roles, and plugins that check the user directly can differ. Previews run on the Dashboard only, for roles that can reach the admin. Network super admins on multisite cannot preview.
+* **New: "All other roles" in every role list.** One checkbox at the top ticks or clears every role except your own. It shows a mixed state when only some are ticked. If ticking it would go past the 50-role limit for a list, nothing changes and Maestro tells you why, rather than saving part of the list.
+* **New: visibility groups.** A visibility group is a named group of people, such as "Reduced view" for a client's staff. Open **Visibility groups** (the people button in the editing toolbar), give the group a name and add people to it. Then tick it in any item's Visibility popover under "Hide this item for visibility groups:" or, on an item with children, "Hide its sub-items for visibility groups:". If you add or remove someone later, every item the group hides follows right away. Deleting a group tells you how many items and people it affects first. The dialog and the help tour explain what a saved group does.
+* A visibility group is not a role. WordPress never sees it, and it grants or removes nothing. Like every hide in Maestro it is cosmetic, so a hidden page still opens by URL for anyone allowed to see it. Up to 20 groups, with up to 50 people each.
+* Only people who can list users (administrators, by default) see or edit visibility groups. Anyone else editing the menu keeps the stored groups as they are. On a multisite network, network super admins are exempt from group hides, as they already are from hides that name a person.
+* **Fixed: people who can edit the menu but not list users were sent the user IDs named in per-user hides.** This only matters when a site gives Maestro editing to a role without the `list_users` capability. Those editors now get the menu without that data, and saving keeps the hides they cannot see.
+* **Improved: phones and tablets.** Tapping a menu item to select it no longer opens the on-screen keyboard. While you rename an item, the editing toolbar rises above the keyboard, and a typed name is kept when you tap another item or turn the device. Dialogs on a phone get a header with a close button. Tablets and other touch screens wider than a phone get the same touch handling.
+* **Improved: the help tour gives every editing control its own tip,** and on a narrow screen it skips controls that are not shown.
+* **Improved: dialogs look and behave alike.** Every editor dialog and the help tour share the same button shapes. A focus outline appears when you use the keyboard, not after a tap, and labels name controls the way the toolbar does.
+* **Fixed: deleting an empty visibility group said its people would see items again.** The confirmation now gives the real counts, such as "It hides 0 items from 0 people", and no longer promises that items reappear when another rule still hides them.
+* **Fixed: on a phone, choosing another toolbar tool left the first dialog open.** The new tool's dialog now replaces it, and only the open tool is highlighted.
+* **Changed: Preview as has its own icon,** a screen with an eye, so it no longer looks like the Visibility button.
+* **Improved: dialogs that save as you go** (Visibility groups, Menu settings and the help tour) have a close button in their header, and save messages float above the editing toolbar instead of covering it. Toolbar hover colours follow your admin colour scheme.
+* **Improved: a save error that stays on screen can be dismissed** with the × beside it. That only hides the message: the save still counts as failed, Preview still waits for a good save, and the message comes back with the next save attempt.
+* **Improved: the Visibility popover and the Visibility groups dialog scroll inside themselves** on a short screen instead of running off it.
+* **Fixed: on a phone, the help tour jumped from its second tip to its last.** Tapping Next closed WordPress's phone menu, which took the editing toolbar with it, so the tour had nothing left to point at. Every tip now shows, and the count leaves out only the width handle and Menu settings, which phones do not have.
+* **Fixed: on a phone, a tap inside the icon picker or the Visibility popover closed the editor.** The same cause as the tour. On a phone on its side, the icon picker also opened below the bottom of the screen; it now fits above the toolbar and scrolls.
+* **Improved: the editing toolbar is smaller on phones.** Upright, it takes at most two rows, even with an item selected, and on its side it takes one. A row that does not fit scrolls sideways instead of wrapping, so every button keeps a full-size touch target. The help tour button is left out on phones. The add and remove separator buttons and, on a phone held upright, Reset All show only their icons there, and keep their names for screen readers and as tooltips.
+* **Changed: Menu settings (the gear) shows only on screens 961px and wider.** Its one setting, the menu width, applies only there, so on phones and small tablets it opened a control that changed nothing you could see. A width saved on a wider screen still applies there.
+* **Fixed: on a phone on its side, edit mode let the page scroll sideways** under the open menu, so phone browsers zoomed the whole screen out.
+
+= 1.7.0 =
+* **New: set the admin menu's width.** In edit mode, open **Menu settings** with the gear button in the toolbar and pick a width from 160px (the WordPress default) to 320px, with the slider or by typing a number. You can also drag the menu's right edge (left edge in right-to-left languages), or focus that edge and use the arrow keys. Shift moves 20px at a time, Home goes back to the default and End to the widest. Long menu names get room instead of wrapping, and the width applies on every admin page, not just while editing. **Use default** sets it back, and so does **Reset All**. **Reset Item** leaves it alone.
+* The width applies only where WordPress shows the full menu: 961px and wider, with the menu expanded. Folded menus and phones keep WordPress's own layout.
+* If another plugin already sets the menu width (Keel or PX, for example), Maestro leaves it alone. Menu settings shows the other plugin's width, even when it changes while you edit, and dragging the edge saves nothing.
+* **Fixed: in right-to-left languages, the editing toolbar sat under the menu.** It reserved space on the left and ran under the menu on the right. It now starts where the menu ends, on the correct side.
+* **Fixed: on a narrow screen the editing toolbar stacked every control on its own line.** Settings, Help and Reset All now get their own row, and the other controls sit side by side.
+* **Fixed: in right-to-left languages, untranslated editor text showed its punctuation in the wrong place.** Text still in English now keeps its own left-to-right order, so its punctuation and the tour's step counter sit where they should.
+* **Fixed: on a phone, edit mode hid the first menu row under the admin bar and shrank the touch targets.** Edit mode now keeps WordPress's own narrow-screen menu layout.
+* **Fixed: submenu text in edit mode started 2px further in than the open submenu's.** Every submenu now lines up.
 
 = 1.6.0 =
 * **New: add, move, and remove menu separators.** In edit mode, separators show as dashed rows you can select. Move one with ▲/▼, Alt+Arrow, or drag. Remove it with **Remove separator**. To add one, select a top-level item and choose **Add separator below**. Separators are top-level only, as in WordPress itself.
@@ -266,6 +338,12 @@ If Maestro saves you time or brings you or your clients the joy of a tidy admin 
 * Editor: click-to-select with a shared panel, debounced single-flight autosave, and folded-mode neutralization.
 
 == Upgrade Notice ==
+
+= 1.9.0 =
+Adds preview as a role, an "All other roles" checkbox in every role list, and visibility groups for hiding items from a named group of people. Improves editing on phones and tablets. Fixes per-user hide data reaching menu editors who cannot list users. Cosmetic only: no access changed.
+
+= 1.7.0 =
+Adds a menu width setting: 160 to 320px, set from Menu settings or by dragging the menu edge, applied on every admin page. Stands aside when another plugin sets the width. Fixes the first menu row hiding under the admin bar on phones. Cosmetic only.
 
 = 1.6.0 =
 Adds separator editing and brings back separators lost after reordering. Fixes icon previews on image-icon plugins, the toolbar over widened menus, and multisite network admin. Warns when Admin Menu Editor is active. Cosmetic only — no access changed.

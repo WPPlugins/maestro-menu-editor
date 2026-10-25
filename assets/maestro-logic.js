@@ -100,6 +100,17 @@ function diffItem( current, pristine ) {
 		fields.push( 'childHiddenUsers' );
 	}
 
+	// Phase 27: the profile axes, on the same terms again. buildConfig() does
+	// not write these onto the item (the profiles map carries them), but the
+	// item still reads as modified, so Reset Item is offered for it.
+	if ( current.hiddenProfiles && current.hiddenProfiles.length > 0 ) {
+		fields.push( 'hiddenProfiles' );
+	}
+
+	if ( current.childHiddenProfiles && current.childHiddenProfiles.length > 0 ) {
+		fields.push( 'childHiddenProfiles' );
+	}
+
 	return { modified: fields.length > 0, fields: fields };
 }
 
@@ -135,8 +146,10 @@ function modeStatusLabel( state, strings ) {
  *   m.childHiddenRoles = [];
  *   m.hiddenUsers      = [];
  *   m.childHiddenUsers = [];
+ *   m.hiddenProfiles      = [];
+ *   m.childHiddenProfiles = [];
  *
- * None of the four visibility axes has a WP-native pristine state — reset
+ * None of the six visibility axes has a WP-native pristine state — reset
  * always clears them to [], top-level or submenu (the child_* fields are simply
  * unused for submenu items).
  *
@@ -159,6 +172,8 @@ function resetItem( item, pristine, isSub ) {
 		childHiddenRoles: [],
 		hiddenUsers:      [],
 		childHiddenUsers: [],
+		hiddenProfiles:      [],
+		childHiddenProfiles: [],
 	};
 	return result;
 }
@@ -287,6 +302,227 @@ function userTargetIds( targets ) {
 }
 
 /**
+ * Does this row carry a hide rule of its own, on ANY of the three own-item
+ * axes? This is what the `.maestro-has-hidden` marker means. Every seed and
+ * toggle site calls this one predicate, because the inline copies drifted
+ * twice (roles-only, then roles-and-users) as axes were added.
+ *
+ * @param {{ hiddenRoles?: string[], hiddenUsers?: object[], hiddenProfiles?: string[] }} m Model item.
+ * @return {boolean}
+ */
+function hasOwnHide( m ) {
+	return !! m && (
+		( m.hiddenRoles || [] ).length > 0 ||
+		( m.hiddenUsers || [] ).length > 0 ||
+		( m.hiddenProfiles || [] ).length > 0
+	);
+}
+
+/**
+ * Is profile `id` on this axis list? Sparse-safe: an absent list is empty.
+ *
+ * @param {string[]|undefined} list Profile IDs.
+ * @param {string} id Profile ID.
+ * @return {boolean}
+ */
+function isProfileAssigned( list, id ) {
+	return ( list || [] ).indexOf( String( id ) ) !== -1;
+}
+
+/**
+ * Turn profile `id` on or off for an axis, returning a NEW list. Turning on
+ * an assigned profile, or off an unassigned one, is a no-op.
+ *
+ * @param {string[]|undefined} list Profile IDs.
+ * @param {string} id Profile ID.
+ * @param {boolean} on Assign (true) or unassign (false).
+ * @return {string[]}
+ */
+function toggleProfile( list, id, on ) {
+	var cur = ( list || [] ).slice();
+	id = String( id );
+	if ( on ) {
+		return cur.indexOf( id ) === -1 ? cur.concat( [ id ] ) : cur;
+	}
+	return cur.filter( function ( p ) { return p !== id; } );
+}
+
+/**
+ * The next free stable profile ID, `p_<n>` with n one above the highest in use.
+ * Never reuses a deleted profile's number within a session, so a stale
+ * reference can never point at a different, newer profile.
+ *
+ * @param {Array<{id:string}>} profiles Current profiles.
+ * @param {number} [floor] Highest number already handed out this session.
+ * @return {string}
+ */
+function nextProfileId( profiles, floor ) {
+	var max = Number( floor ) || 0;
+	( profiles || [] ).forEach( function ( p ) {
+		var m = /^p_([1-9][0-9]*)$/.exec( String( p.id ) );
+		if ( m && Number( m[ 1 ] ) > max ) { max = Number( m[ 1 ] ); }
+	} );
+	return 'p_' + ( max + 1 );
+}
+
+/**
+ * The highest p_<n> number among the profiles the editor loaded, as the
+ * starting floor for nextProfileId(). Starting from 0 would let deleting a
+ * loaded profile and creating another reuse its ID, and the new profile would
+ * inherit whatever the old one still had pointing at it (a carried hide).
+ *
+ * @param {Array<{id:string}>} profiles Profiles loaded with the page.
+ * @return {number}
+ */
+function profileIdFloor( profiles ) {
+	return Number( nextProfileId( profiles ).slice( 2 ) ) - 1;
+}
+
+/**
+ * The carry list without a deleted profile's entry, as a new map, so that
+ * profile's unrendered hides are not written back on the next save.
+ *
+ * @param {Object<string, object>|undefined} carry Unrendered hides per profile.
+ * @param {string} id Deleted profile ID.
+ * @return {Object<string, object>}
+ */
+function dropProfileCarry( carry, id ) {
+	var out = Object.create( null );
+	Object.keys( carry || {} ).forEach( function ( key ) {
+		if ( key !== String( id ) ) { out[ key ] = carry[ key ]; }
+	} );
+	return out;
+}
+
+/**
+ * Why a profile name cannot be used, or '' when it can. Mirrors
+ * Config::clean_profiles(): trimmed, non-empty, unique ignoring case.
+ *
+ * @param {string} name Proposed name.
+ * @param {Array<{id:string,name:string}>} profiles Current profiles.
+ * @param {string} [exceptId] The profile being renamed, which may keep its own name.
+ * @return {''|'empty'|'taken'}
+ */
+function profileNameProblem( name, profiles, exceptId ) {
+	var n = String( name || '' ).trim();
+	if ( ! n ) { return 'empty'; }
+	var fold = n.toLowerCase();
+	var taken = ( profiles || [] ).some( function ( p ) {
+		return String( p.id ) !== String( exceptId ) && String( p.name ).trim().toLowerCase() === fold;
+	} );
+	return taken ? 'taken' : '';
+}
+
+/** Build a deletion confirmation without promising visibility changes. */
+function profileDeleteMessage( name, items, people, strings ) {
+	var template = items === 1 ?
+		( people === 1 ? strings.profileDeleteBoth : strings.profileDeleteItem ) :
+		( people === 1 ? strings.profileDeletePerson : strings.profileDeleteConfirm );
+	var message = template
+		.replace( '%1$s', function () { return name; } )
+		.replace( '%2$d', function () { return String( items ); } )
+		.replace( '%3$d', function () { return String( people ); } );
+	if ( items > 0 && people > 0 ) {
+		message += ' ' + strings.profileDeleteEffect;
+	}
+	return message;
+}
+
+/**
+ * How many items a profile hides, counted from the editor's assignments: an
+ * item hidden through both its own and its sub-items axis counts once.
+ *
+ * @param {string} id Profile ID.
+ * @param {Array<{key:string, own?:string[], child?:string[]}>} assignments Per-item profile axes.
+ * @return {number}
+ */
+function profileItemCount( id, assignments ) {
+	var n = 0;
+	( assignments || [] ).forEach( function ( a ) {
+		if ( isProfileAssigned( a.own, id ) || isProfileAssigned( a.child, id ) ) { n++; }
+	} );
+	return n;
+}
+
+/**
+ * Build the `profiles` map the server stores, from the editor's profile list
+ * and the per-item assignments in menu order.
+ *
+ * The item axes are the editor's source of truth for WHAT a profile hides,
+ * exactly as hiddenRoles is: the hide-lists are rebuilt from them on every
+ * save. Config::sanitize() then compiles the map back onto the items. Lists
+ * are sparse (omitted when empty), and an empty profile list yields an empty
+ * map, which is how the last profile is deleted (a missing key keeps the
+ * stored map).
+ *
+ * @param {Array<{id:string, name:string, users?:Array<{id:number}>}>} profiles Editor profiles.
+ * @param {Array<{key:string, own?:string[], child?:string[]}>} assignments Per-item profile axes.
+ * @return {Object<string, {name:string, users?:number[], hides?:string[], child_hides?:string[]}>}
+ */
+function buildProfilesPayload( profiles, assignments ) {
+	var out = Object.create( null );
+	( profiles || [] ).forEach( function ( p ) {
+		var entry = { name: String( p.name ) };
+		var users = userTargetIds( p.users || [] );
+		var hides = [];
+		var childHides = [];
+		( assignments || [] ).forEach( function ( a ) {
+			if ( isProfileAssigned( a.own, p.id ) ) { hides.push( a.key ); }
+			if ( isProfileAssigned( a.child, p.id ) ) { childHides.push( a.key ); }
+		} );
+		if ( users.length ) { entry.users = users; }
+		if ( hides.length ) { entry.hides = hides; }
+		if ( childHides.length ) { entry.child_hides = childHides; }
+		out[ String( p.id ) ] = entry;
+	} );
+	return out;
+}
+
+/**
+ * Add the stored hides of items the editor did not render, so a save keeps
+ * them.
+ *
+ * buildConfig() gathers assignments from the menu on screen, and the save is a
+ * full replace. A profile hiding a page whose plugin is switched off for now
+ * would otherwise lose that hide on the next unrelated edit, and get it back
+ * never. The server lists those hides (Assets::profile_carry(), which matches
+ * by normalized key); this appends them. A key the assignments already hold
+ * is skipped, since the model is current for it, the same way
+ * carrySeparators() keeps only a stored separator core trimmed.
+ *
+ * @param {Array<{key:string, own?:string[], child?:string[]}>} assignments Assignments from the rendered menu.
+ * @param {Object<string, {hides?:string[], child_hides?:string[]}>|undefined} stored Unrendered hides per profile.
+ * @return {Array<{key:string, own:string[], child:string[]}>} A new list: the input, then the carried keys.
+ */
+function carryProfileHides( assignments, stored ) {
+	var seen = Object.create( null );
+	var out = ( assignments || [] ).map( function ( a ) {
+		seen[ a.key ] = true;
+		return { key: a.key, own: ( a.own || [] ).slice(), child: ( a.child || [] ).slice() };
+	} );
+	var extra = Object.create( null );
+	var order = [];
+	function slot( key ) {
+		if ( ! extra[ key ] ) {
+			extra[ key ] = { key: key, own: [], child: [] };
+			order.push( key );
+		}
+		return extra[ key ];
+	}
+	Object.keys( stored || {} ).forEach( function ( id ) {
+		var p = stored[ id ] || {};
+		( p.hides || [] ).forEach( function ( key ) {
+			if ( ! seen[ key ] ) { slot( key ).own.push( id ); }
+		} );
+		( p.child_hides || [] ).forEach( function ( key ) {
+			if ( ! seen[ key ] ) { slot( key ).child.push( id ); }
+		} );
+	} );
+	order.forEach( function ( key ) { out.push( extra[ key ] ); } );
+	return out;
+}
+
+/**
  * Is this target the user currently doing the editing?
  *
  * Drives the inline self-target caution. Self-targeting is PERMITTED — a
@@ -364,6 +600,127 @@ function carrySeparators( o ) {
 	return { order: order, added: added };
 }
 
+/* ---------- admin menu width (Phase 28) -------------------------------- */
+
+/**
+ * Bound a requested menu width, mirroring PHP's Config::clean_menu_width().
+ *
+ * @param {*}      value  Raw value (a number, or a string of digits).
+ * @param {Object} bounds { min, max, default } from Config's constants.
+ * @return {number|null} Bounded integer, or null when invalid or the default
+ *                       (the sparse contract never stores the default).
+ */
+function clampMenuWidth( value, bounds ) {
+	var n;
+	if ( typeof value === 'number' ) {
+		if ( ! isFinite( value ) ) { return null; }
+		n = Math.round( value );
+	} else if ( typeof value === 'string' && /^[0-9]+$/.test( value ) ) {
+		n = parseInt( value, 10 );
+	} else {
+		return null;
+	}
+	n = Math.max( bounds.min, Math.min( bounds.max, n ) );
+	return n === bounds.default ? null : n;
+}
+
+/**
+ * The CSS that applies a menu width. Must stay byte-identical to PHP's
+ * Assets::menu_width_css(), so the live preview is what a reload will show;
+ * the JS and PHP suites assert the same literal.
+ *
+ * @param {number} width Width in px.
+ * @return {string}
+ */
+function menuWidthCss( width ) {
+	// parseInt truncates like PHP's (int) cast, so the two builders agree.
+	var n  = parseInt( width, 10 );
+	var px = ( n || 0 ) + 'px';
+
+	return '@media screen and (min-width: 961px){' +
+		'body:not(.folded) #adminmenuback,body:not(.folded) #adminmenuwrap,body:not(.folded) #adminmenu,' +
+		'body:not(.folded) #adminmenu .wp-has-current-submenu .wp-submenu{width:' + px + '}' +
+		'body:not(.rtl):not(.folded) #wpcontent,body:not(.rtl):not(.folded) #wpfooter{margin-left:' + px + '}' +
+		'body.rtl:not(.folded) #wpcontent,body.rtl:not(.folded) #wpfooter{margin-right:' + px + '}' +
+		'body:not(.rtl):not(.folded) #adminmenu .wp-not-current-submenu .wp-submenu{left:' + px + '}' +
+		'body.rtl:not(.folded) #adminmenu .wp-not-current-submenu .wp-submenu{right:' + px + '}' +
+		'}';
+}
+
+/**
+ * Turn a pointer position during the edge drag into a bounded width.
+ *
+ * @param {number}  clientX Pointer x.
+ * @param {Object}  rect    The menu's { left, right } edges.
+ * @param {boolean} rtl     Whether the admin is right-to-left.
+ * @param {Object}  bounds  { min, max, default }.
+ * @return {number|null} As clampMenuWidth().
+ */
+function menuWidthFromPointer( clientX, rect, rtl, bounds ) {
+	return clampMenuWidth( rtl ? rect.right - clientX : clientX - rect.left, bounds );
+}
+
+/* ---------- select-all roles (Phase 29, UX-14) ------------------------ */
+
+/**
+ * The roles an "All other roles" control ticks: every role in the list that
+ * the editing user does not hold, and none that is locked. Locked rows are
+ * derived from the parent's own hide and must never be written into the
+ * model (see isChildRoleLockedByParent()).
+ *
+ * @param {string[]}  roleKeys Every role, in display order.
+ * @param {string[]}  ownRoles The editing user's roles on this site.
+ * @param {Function}  isLocked roleKey -> boolean.
+ * @return {string[]} The targets, in display order.
+ */
+function selectAllRoleTargets( roleKeys, ownRoles, isLocked ) {
+	var own = ownRoles || [];
+	return ( roleKeys || [] ).filter( function ( r ) {
+		return own.indexOf( r ) === -1 && ! ( isLocked && isLocked( r ) );
+	} );
+}
+
+/**
+ * How much of the targets a stored set already covers. Roles outside the
+ * targets (the user's own, or locked ones) do not count.
+ *
+ * @param {string[]} set     The stored role set.
+ * @param {string[]} targets From selectAllRoleTargets().
+ * @return {string} 'none', 'some' or 'all'. With no targets, 'none'.
+ */
+function selectAllState( set, targets ) {
+	var s = set || [];
+	var hit = targets.filter( function ( r ) { return s.indexOf( r ) !== -1; } ).length;
+	if ( ! targets.length || ! hit ) {
+		return 'none';
+	}
+	return hit === targets.length ? 'all' : 'some';
+}
+
+/**
+ * The stored set after ticking (on) or clearing (off) every target. Entries
+ * that are not targets are kept either way. Never mutates `set`.
+ *
+ * @param {string[]} set     The stored role set.
+ * @param {string[]} targets From selectAllRoleTargets().
+ * @param {boolean}  on      True to tick every target, false to clear them.
+ * @param {number}   [max]   Server role limit, including retained entries.
+ * @return {string[]|null} A new set, or null if selecting would exceed max.
+ *                        Clearing is always allowed; never select a prefix.
+ */
+function applySelectAll( set, targets, on, max ) {
+	var s = ( set || [] ).slice();
+	if ( ! on ) {
+		return s.filter( function ( r ) { return targets.indexOf( r ) === -1; } );
+	}
+	targets.forEach( function ( r ) {
+		if ( s.indexOf( r ) === -1 ) {
+			s.push( r );
+		}
+	} );
+	return typeof max === 'number' && s.length > max ? null : s;
+}
+
 /* ---------- dual-export guard ----------------------------------------- */
 
 var api = {
@@ -378,7 +735,24 @@ var api = {
 	removeUserTarget:          removeUserTarget,
 	userTargetIds:             userTargetIds,
 	isSelfTarget:              isSelfTarget,
+	hasOwnHide:                hasOwnHide,
+	isProfileAssigned:         isProfileAssigned,
+	toggleProfile:             toggleProfile,
+	nextProfileId:             nextProfileId,
+	profileIdFloor:            profileIdFloor,
+	dropProfileCarry:          dropProfileCarry,
+	profileNameProblem:        profileNameProblem,
+	profileItemCount:          profileItemCount,
+	profileDeleteMessage:      profileDeleteMessage,
+	buildProfilesPayload:      buildProfilesPayload,
+	carryProfileHides:         carryProfileHides,
 	carrySeparators:           carrySeparators,
+	clampMenuWidth:            clampMenuWidth,
+	menuWidthCss:              menuWidthCss,
+	menuWidthFromPointer:      menuWidthFromPointer,
+	selectAllRoleTargets:      selectAllRoleTargets,
+	selectAllState:            selectAllState,
+	applySelectAll:            applySelectAll,
 };
 
 if ( typeof module !== 'undefined' && module.exports ) {
