@@ -50,6 +50,9 @@
 	var droppedSeparators = [];
 	// Phase 28: the one menu-wide setting so far. null means "use WordPress's
 	// default"; the sparse contract never stores the default itself.
+	var transferBusy = false;
+	var transferReloadRequired = false;
+	var transferEditVersion = 0;
 	var widthBounds = D.menuWidth || { min: 160, max: 320, default: 160, value: null };
 	var menuWidth = widthBounds.value || null;
 	var widthPreviewEl = null;  // <style> holding the live preview rule
@@ -97,6 +100,7 @@
 		n.dir = 'auto';
 	}
 	function removePopover( pop ) {
+		if ( transferReloadRequired ) { return; }
 		if ( pop.maestroAnchor ) { pop.maestroAnchor.setAttribute( 'aria-expanded', 'false' ); }
 		if ( pop.maestroCleanup ) { pop.maestroCleanup(); }
 		pop.remove();
@@ -402,6 +406,9 @@
 			model[ node.slug ] = {
 				title: node.title,
 				icon: node.icon,
+				// Which picker set the icon belongs to ('' for none or a
+				// plugin's own icon), matched server-side by Assets.
+				iconSet: node.iconSet || '',
 				hiddenRoles: node.hiddenRoles.slice(),
 				isSub: false,
 				// COMPAT-10 (REVISED): child_hidden_roles is a parent-only,
@@ -1226,8 +1233,9 @@
 		pop.setAttribute( 'aria-label', I.iconDialog );
 
 		// --- choose an icon, persist, close ---
-		function choose( iconId ) {
-			model[ slug ].icon = iconId;
+		function choose( iconId, setId ) {
+			model[ slug ].icon    = iconId;
+			model[ slug ].iconSet = setId || '';
 			var li = liForKey( slug );
 			if ( li ) { applyIconPreview( li, iconId || 'none' ); }
 			closePopovers();
@@ -1281,26 +1289,7 @@
 			panel.setAttribute( 'aria-labelledby', tabId );
 			panel.hidden = si !== 0;
 
-			set.icons.forEach( function ( ic ) {
-				var b = el( 'button', 'maestro-icon-cell' + ( set.type === 'class' ? ' dashicons ' + ic.class : ' maestro-icon-img' ) );
-				b.type = 'button';
-				b.title = ic.label;
-				b.setAttribute( 'aria-label', ic.label );
-				b.dataset.maestroName = ( ic.label || '' ).toLowerCase();
-				b.tabIndex = -1;
-				if ( model[ slug ].icon === ic.id ) {
-					b.classList.add( 'is-current' );
-					b.setAttribute( 'aria-pressed', 'true' );
-				}
-				if ( set.type === 'data' ) {
-					var im = el( 'img' );
-					im.src = ic.src;
-					im.alt = '';
-					b.appendChild( im );
-				}
-				b.addEventListener( 'click', function ( e ) { e.preventDefault(); choose( ic.id ); } );
-				panel.appendChild( b );
-			} );
+			if ( set.icons ) { addCells( set, panel, set.icons ); }
 
 			pop.appendChild( panel );
 			panels.push( panel );
@@ -1308,13 +1297,79 @@
 			tab.addEventListener( 'click', function () { activateTab( si ); } );
 		} );
 
-		function activateTab( idx ) {
+		// One button per icon. The glyph sits in a child, never on the button:
+		// core's `.dashicons` rule pins its element to 20px wide, which held a
+		// Dashicons cell to a narrow, tall strip, and a Bootstrap cell paints
+		// its SVG as a mask in the cell's text colour so both tabs match.
+		function addCells( set, panel, icons ) {
+			icons.forEach( function ( ic ) {
+				var id = ic.id || ic.src; // A data set stores the data-URI itself.
+				var b  = el( 'button', 'maestro-icon-cell' );
+				b.type = 'button';
+				b.title = ic.label;
+				b.setAttribute( 'aria-label', ic.label );
+				b.dataset.maestroName = ( ( ic.label || '' ) + ' ' + ( ic.terms || '' ) ).toLowerCase();
+				b.tabIndex = -1;
+				if ( model[ slug ].icon === id ) {
+					b.classList.add( 'is-current' );
+					b.setAttribute( 'aria-pressed', 'true' );
+				}
+				var glyph = el( 'span', set.type === 'class' ? 'dashicons ' + ic.class : 'maestro-icon-mask' );
+				glyph.setAttribute( 'aria-hidden', 'true' );
+				if ( set.type === 'class' ) {
+					b.dataset.maestroIcon = ic.class;
+				} else {
+					glyph.style.setProperty( '--maestro-icon', 'url("' + id + '")' );
+				}
+				b.appendChild( glyph );
+				b.addEventListener( 'click', function ( e ) { e.preventDefault(); choose( id, set.id ); } );
+				panel.appendChild( b );
+			} );
+		}
+
+		// A set with a `url` (Bootstrap) is fetched the first time its tab opens,
+		// so its few hundred KB of data-URIs stay out of every edit-mode page.
+		// The promise is kept on the set, so reopening the picker reuses it.
+		function loadSet( set, panel ) {
+			if ( ! set.url || panel.dataset.maestroLoaded ) { return; }
+			panel.dataset.maestroLoaded = '1';
+			panel.setAttribute( 'aria-busy', 'true' );
+			// Reuse a failed attempt's status line, so a retry that succeeds
+			// leaves no stale error behind.
+			var status = panel.querySelector( '.maestro-icon-status' );
+			if ( ! status ) {
+				status = el( 'p', 'maestro-icon-status' );
+				panel.appendChild( status );
+			}
+			status.textContent = I.iconLoading;
+			if ( ! set.request ) {
+				set.request = window.fetch( set.url, { credentials: 'same-origin' } ).then( function ( r ) {
+					if ( ! r.ok ) { throw new Error( r.status ); }
+					return r.json();
+				} );
+				// Let a later open try again after a failure.
+				set.request.catch( function () { set.request = null; } );
+			}
+			set.request.then( function ( data ) {
+				panel.removeChild( status );
+				addCells( set, panel, data.icons || [] );
+				panel.removeAttribute( 'aria-busy' );
+				applyFilter();
+			} ).catch( function () {
+				status.textContent = I.iconLoadError;
+				panel.removeAttribute( 'aria-busy' );
+				delete panel.dataset.maestroLoaded;
+			} );
+		}
+
+		function activateTab( idx, keepFocus ) {
 			tabs.forEach( function ( t, i ) {
 				t.setAttribute( 'aria-selected', i === idx ? 'true' : 'false' );
 				t.tabIndex = i === idx ? 0 : -1;
 				panels[ i ].hidden = i !== idx;
 			} );
-			tabs[ idx ].focus();
+			loadSet( sets[ idx ], panels[ idx ] );
+			if ( ! keepFocus ) { tabs[ idx ].focus(); }
 			applyFilter();
 		}
 
@@ -1329,7 +1384,7 @@
 		function visibleCells() {
 			var panel = panels.find( function ( p ) { return ! p.hidden; } );
 			if ( ! panel ) { return []; }
-			return Array.prototype.filter.call( panel.children, function ( c ) { return ! c.hidden; } );
+			return Array.prototype.filter.call( panel.querySelectorAll( '.maestro-icon-cell' ), function ( c ) { return ! c.hidden; } );
 		}
 		pop.addEventListener( 'keydown', function ( e ) {
 			if ( ! /^Arrow/.test( e.key ) ) { return; }
@@ -1357,7 +1412,7 @@
 			var panel = panels.find( function ( p ) { return ! p.hidden; } );
 			if ( ! panel ) { return; }
 			var firstShown = null;
-			Array.prototype.forEach.call( panel.children, function ( c ) {
+			Array.prototype.forEach.call( panel.querySelectorAll( '.maestro-icon-cell' ), function ( c ) {
 				var hit = ! q || ( c.dataset.maestroName || '' ).indexOf( q ) !== -1;
 				c.hidden = ! hit;
 				c.tabIndex = -1;
@@ -1393,6 +1448,12 @@
 				first.focus();
 			}
 		} );
+
+		// Open on the set the current icon comes from. The server matched it
+		// against the real catalogs (iconSet), so a plugin's own SVG icon stays
+		// on Dashicons, and the Bootstrap file is fetched only when needed.
+		var startTab = sets.findIndex( function ( set ) { return set.id === model[ slug ].iconSet; } );
+		activateTab( startTab > 0 ? startTab : 0, true );
 
 		var reposition = placePopover( pop, anchorBtn );
 		applyFilter();
@@ -1514,7 +1575,7 @@
 		pop.setAttribute( 'aria-modal', 'true' );
 		pop.setAttribute( 'aria-labelledby', 'maestro-settings-title' );
 
-		var title = el( 'h2', 'maestro-settings-title', I.menuWidth );
+		var title = el( 'h2', 'maestro-settings-title', I.settings );
 		title.id = 'maestro-settings-title';
 		pop.appendChild( title );
 
@@ -1555,6 +1616,7 @@
 		hint.id = 'maestro-width-hint';
 		group.appendChild( hint );
 		pop.appendChild( group );
+		buildTransferControls( pop );
 
 		var actions = el( 'div', 'maestro-settings-actions' );
 		var reset = el( 'button', 'button maestro-width-reset', I.widthUseDefault );
@@ -1587,6 +1649,7 @@
 		} );
 
 		function close() {
+			if ( transferReloadRequired ) { return; }
 			widthControls = null;
 			closePopovers();
 			anchorBtn.focus();
@@ -1602,7 +1665,7 @@
 			}
 			if ( e.key !== 'Tab' ) { return; }
 			var focusable = Array.prototype.filter.call(
-				pop.querySelectorAll( 'input, button' ),
+				pop.querySelectorAll( 'input, button, a[href]' ),
 				function ( n ) { return ! n.disabled && n.offsetParent !== null; }
 			);
 			if ( ! focusable.length ) { return; }
@@ -1633,6 +1696,206 @@
 		syncWidthControls();
 		range.focus();
 	}
+
+	/* Phase 31: explicit file review/apply in desktop Settings. */
+	function buildTransferControls( pop ) {
+		var section = el( 'section', 'maestro-transfer' );
+		section.appendChild( el( 'h3', '', I.transferTitle ) );
+		section.appendChild( el( 'p', 'description', I.transferIntro ) );
+		var exportBtn = el( 'button', 'button', I.transferExport );
+		exportBtn.type = 'button';
+		section.appendChild( exportBtn );
+		var label = el( 'label', 'maestro-transfer-file-label', I.transferFile );
+		label.htmlFor = 'maestro-transfer-file';
+		section.appendChild( label );
+		var file = el( 'input', 'maestro-transfer-file' );
+		file.id = label.htmlFor;
+		file.type = 'file';
+		file.accept = '.json,application/json';
+		section.appendChild( file );
+		var review = el( 'button', 'button', I.transferReview );
+		review.type = 'button';
+		section.appendChild( review );
+		var result = el( 'div', 'maestro-transfer-result' );
+		result.setAttribute( 'role', 'status' );
+		result.setAttribute( 'aria-live', 'polite' );
+		section.appendChild( result );
+		var confirmLabel = el( 'label', 'maestro-transfer-confirm' );
+		var confirm = el( 'input' );
+		confirm.type = 'checkbox';
+		confirmLabel.appendChild( confirm );
+		confirmLabel.appendChild( document.createTextNode( I.transferConfirmReset ) );
+		confirmLabel.hidden = true;
+		section.appendChild( confirmLabel );
+		var apply = el( 'button', 'button button-primary', I.transferApply );
+		apply.type = 'button';
+		apply.hidden = true;
+		section.appendChild( apply );
+		pop.appendChild( section );
+		var source = '', context = '', analysis = '', reviewedVersion = 0;
+		var storageKey = 'maestroTransferResult:' + D.restUrl;
+
+		function lock( busy ) {
+			transferBusy = busy;
+			// The dialog is a sibling of #adminmenu, so it remains operable.
+			[ document.getElementById( 'adminmenu' ), document.querySelector( '.maestro-toolbar' ), document.getElementById( 'wpadminbar' ) ].forEach( function ( n ) {
+				if ( n ) { n.inert = busy; }
+			} );
+			[ exportBtn, file, review, apply ].forEach( function ( b ) { b.disabled = busy; } );
+			pop.inert = busy;
+			pop.setAttribute( 'aria-busy', String( busy ) );
+		}
+		async function request( url, payload ) {
+			var r = await fetch( url, {
+				method: payload ? 'POST' : 'GET', credentials: 'same-origin',
+				headers: { 'Content-Type': 'application/json', 'X-WP-Nonce': D.nonce },
+				body: payload ? JSON.stringify( payload ) : undefined
+			} );
+			var data = await r.json();
+			if ( ! r.ok ) {
+				var err = new Error( data.message || I.transferFailure );
+				// A JSON 4xx is the server refusing before it writes. Anything
+				// else (no reply, unreadable reply, 5xx) leaves the outcome unknown.
+				err.maestroRefused = r.status < 500;
+				throw err;
+			}
+			return data;
+		}
+		async function saved() {
+			if ( saveTimer || saveInFlight || savePending ) { await flushAutosave(); }
+			if ( ! lastSaveOk ) { throw new Error( I.transferSaveFailed ); }
+		}
+		function downloadJson( data, filename ) {
+			var url = URL.createObjectURL( new Blob( [ JSON.stringify( data, null, 2 ) + '\n' ], { type: 'application/json' } ) );
+			var a = el( 'a' ); a.href = url; a.download = filename;
+			// A synthetic download is not an outside click dismissing Settings.
+			a.addEventListener( 'click', function ( e ) { e.stopPropagation(); } );
+			document.body.appendChild( a ); a.click(); a.remove();
+			setTimeout( function () { URL.revokeObjectURL( url ); }, 1000 );
+		}
+		function show( message, report ) {
+			result.textContent = message;
+			if ( report && report.length ) {
+				result.appendChild( el( 'p', '', I.transferDrops ) );
+				var list = el( 'ul' );
+				report.slice( 0, 50 ).forEach( function ( row ) { list.appendChild( el( 'li', '', row.reference ) ); } );
+				result.appendChild( list );
+				var download = el( 'button', 'button', I.transferReport );
+				download.type = 'button';
+				download.addEventListener( 'click', function () { downloadJson( report, 'maestro-import-report.json' ); } );
+				result.appendChild( download );
+			}
+			speak( message );
+		}
+		async function work( run ) {
+			if ( transferBusy ) { return; }
+			// Locking disables and inerts the pressed button, which drops focus
+			// to <body>. Hand it back, or keyboard and screen-reader users are
+			// left outside the dialog with the result they just asked for.
+			var returnTo = document.activeElement;
+			lock( true );
+			show( I.transferWaiting );
+			try { await run(); } catch ( e ) {
+				analysis = '';
+				apply.hidden = true;
+				show( e.message || I.transferFailure );
+			} finally {
+				if ( ! transferReloadRequired ) {
+					lock( false );
+					if ( returnTo && pop.contains( returnTo ) && ! returnTo.disabled && ! returnTo.hidden && ! pop.contains( document.activeElement ) ) {
+						returnTo.focus();
+					}
+				}
+			}
+		}
+		file.addEventListener( 'change', function () {
+			analysis = ''; apply.hidden = true; confirmLabel.hidden = true; confirm.checked = false;
+			result.textContent = '';
+		} );
+		exportBtn.addEventListener( 'click', function () {
+			work( async function () {
+				await saved();
+				var data = await request( D.restUrl + '/export' );
+				downloadJson( data, 'maestro-menu-config.json' );
+				result.textContent = '';
+			} );
+		} );
+		review.addEventListener( 'click', function () {
+			work( async function () {
+				analysis = ''; apply.hidden = true;
+				if ( ! file.files.length ) { throw new Error( I.transferFileRequired ); }
+				if ( file.files[ 0 ].size > D.transferMaxBytes ) { throw new Error( I.transferTooLarge ); }
+				await saved();
+				source = await file.files[ 0 ].text();
+				// This authenticated request really builds the menu before snapshotting.
+				context = ( await request( D.transferContextUrl ) ).context;
+				var data = await request( D.restUrl + '/import', { file: source, context: context, mode: 'analyze' } );
+				analysis = data.analysis;
+				reviewedVersion = transferEditVersion;
+				confirm.checked = false; confirmLabel.hidden = ! data.empty;
+				show( data.empty ? I.transferReset : I.transferReady, data.report );
+				apply.hidden = false;
+			} );
+		} );
+		apply.addEventListener( 'click', function () {
+			if ( ! confirmLabel.hidden && ! confirm.checked ) { confirm.focus(); return; }
+			work( async function () {
+				// Applying must never POST the old full-replace model first.
+				if ( transferEditVersion !== reviewedVersion || saveTimer || saveInFlight || savePending || ! lastSaveOk ) {
+					throw new Error( I.transferChanged );
+				}
+				var data;
+				try {
+					data = await request( D.restUrl + '/import', { file: source, context: context, mode: 'apply', analysis: analysis, confirm_empty: confirm.checked } );
+				} catch ( e ) {
+					if ( e.maestroRefused ) { throw e; }
+					// The server may have committed the import before the reply was
+					// lost. Resuming would autosave the old model over it.
+					requireReload( I.transferUncertain );
+					return;
+				}
+				try { sessionStorage.setItem( storageKey, I.transferSuccess ); } catch ( e ) { /* Optional reload feedback. */ }
+				requireReload( I.transferSuccess, data.report );
+				window.location.reload();
+			} );
+		} );
+
+		// Never resume editing the old full-replace model, even when the browser
+		// cancels navigation. Only recovery/report controls stay live.
+		function requireReload( message, report ) {
+			transferReloadRequired = true;
+			show( message, report );
+			pop.querySelectorAll( 'input, button' ).forEach( function ( control ) {
+				control.disabled = ! result.contains( control );
+			} );
+			var reload = el( 'a', 'button button-primary', I.transferReload );
+			reload.href = window.location.href;
+			result.appendChild( reload );
+			pop.inert = false;
+			pop.setAttribute( 'aria-busy', 'false' );
+			reload.focus();
+		}
+	}
+
+	(function transferNotice() {
+		try {
+			var key = 'maestroTransferResult:' + D.restUrl;
+			var text = sessionStorage.getItem( key );
+			if ( text ) {
+				sessionStorage.removeItem( key );
+				var notice = el( 'div', 'notice notice-success maestro-transfer-notice' );
+				notice.appendChild( el( 'p', '', I.transferSuccess ) );
+				document.querySelector( '#wpbody-content' ).prepend( notice );
+				// A notice already on the page at load is not announced; say it.
+				// wp.a11y creates its live regions on DOM ready, so wait for it.
+				if ( window.wp && window.wp.domReady ) {
+					window.wp.domReady( function () { setTimeout( function () { speak( I.transferSuccess ); }, 500 ); } );
+				} else {
+					setTimeout( function () { speak( I.transferSuccess ); }, 500 );
+				}
+			}
+		} catch ( e ) { /* Storage is optional; persisted settings are authoritative. */ }
+	})();
 
 	/*
 	 * The Hiding profiles dialog (Phase 27): create, rename and delete
@@ -2012,6 +2275,17 @@
 	function applyIconPreview( li, icon ) {
 		var img = li.querySelector( '.wp-menu-image' );
 		if ( ! img ) { return; }
+
+		// #172: an SVG data-URI is painted as a mask in the glyph colour
+		// (maestro-admin-bar.css), the way Replay marks a stored one. Every
+		// other icon form clears the mark, including one Replay put there.
+		var masked = /^data:image\/svg\+xml/.test( icon );
+		li.classList.toggle( 'maestro-mask-icon', masked );
+		if ( masked ) {
+			li.style.setProperty( '--maestro-icon', 'url("' + icon.replace( /"/g, '%22' ) + '")' );
+		} else {
+			li.style.removeProperty( '--maestro-icon' );
+		}
 
 		// A URL icon (UpdraftPlus, miniOrange SAML, ...) is printed by core as an
 		// <img> inside the menu image, which would sit on top of any new icon.
@@ -2798,7 +3072,8 @@
 		if ( li ) { li.classList.remove( 'maestro-has-hidden' ); }
 
 		if ( ! m.isSub ) {
-			m.icon = def.icon || '';
+			m.icon    = def.icon || '';
+			m.iconSet = def.iconSet || '';
 			// Always refresh — when the pristine icon is empty this clears any
 			// stale dashicon preview rather than leaving it until reload.
 			if ( li ) { applyIconPreview( li, m.icon ); }
@@ -2858,10 +3133,12 @@
 		// its top, a dialog above the toolbar grew DOWN past the viewport, and
 		// focusing a control in the overflow then scrolled the page (Phase 27,
 		// measured at 1280x720). Re-anchor on resize so it grows upward instead.
+		// Settings grows the same way when Review file adds its report and
+		// Import button, which then ran under the toolbar and off the screen.
 		// Other popovers keep a fixed place, so filtering icons does not move
 		// the grid under the pointer.
 		var ro;
-		var grows = pop.classList.contains( 'maestro-vis-popover' ) || pop.classList.contains( 'maestro-profiles-popover' );
+		var grows = pop.classList.contains( 'maestro-vis-popover' ) || pop.classList.contains( 'maestro-profiles-popover' ) || pop.classList.contains( 'maestro-settings-popover' );
 		if ( grows && window.ResizeObserver ) {
 			ro = new window.ResizeObserver( function () {
 				if ( ! document.contains( pop ) ) { ro.disconnect(); return; }
@@ -2887,6 +3164,7 @@
 			pop.maestroCleanup = null;
 		}
 		function resize() {
+			if ( transferReloadRequired ) { position(); return; }
 			if ( window.innerWidth < 961 && pop.classList.contains( 'maestro-settings-popover' ) && ! pop.classList.contains( 'maestro-profiles-popover' ) && ! pop.classList.contains( 'maestro-preview-popover' ) ) {
 				removePopover( pop );
 				var help = document.querySelector( '.maestro-tour-help' );
@@ -3197,6 +3475,8 @@
 	}
 
 	function scheduleAutosave() {
+		if ( transferBusy ) { return; }
+		transferEditVersion++;
 		setStatus( 'saving' );
 		if ( saveTimer ) { clearTimeout( saveTimer ); }
 		saveTimer = setTimeout( doAutosave, 500 );
@@ -3218,6 +3498,7 @@
 	// resolves only after the whole chain (including the trailing save) is done,
 	// so bindAdminBarExit's click intercept can safely await it.
 	function doAutosave() {
+		if ( transferReloadRequired ) { return Promise.resolve(); }
 		saveTimer = null;
 
 		if ( saveInFlight ) {
@@ -3553,7 +3834,8 @@
 			{ text: I.tourStepResetItem, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.resetBtn ); } },
 			{ text: I.tourStepSeparator, placement: 'top', before: tourSelectFirst, anchor: function () { return tourShown( panel.addSepBtn ); } },
 			// The edge handle and the Settings gear only render at 961px and
-			// wider (maestro.css): the width they set does not apply below it.
+			// wider (maestro.css): the width they set does not apply below it,
+			// and export/import is a desk task.
 			{ text: I.tourStepWidth, placement: 'right', byViewport: true, anchor: function () { return tourShown( widthHandle ); } },
 			{ text: I.tourStepProfiles, placement: 'top', anchor: function () { return tourShown( profilesBtn ); } },
 			// Role preview (Phase 30) sits between the groups and Settings.

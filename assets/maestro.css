@@ -407,6 +407,7 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 	border: 1px solid transparent;
 	border-radius: 3px;
 	min-height: 40px; /* matches min-size so solid glyphs sit on a consistent 20px grid */
+	aspect-ratio: 1; /* square at any track width, in both tabs */
 	padding: 9px; /* (40px - 20px img - 2px border) / 2 = 9px; centers glyph precisely */
 	cursor: pointer;
 	color: #1d2327;
@@ -415,10 +416,28 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 	justify-content: center;
 	box-sizing: border-box;
 }
-.maestro-icon-cell img {
+.maestro-icon-cell .dashicons,
+.maestro-icon-mask {
+	display: block;
 	width: 20px;
 	height: 20px;
-	display: block;
+}
+/* A Bootstrap icon's SVG as a mask in the cell's text colour, so it matches
+ * the Dashicons beside it; without mask support, its own baked grey shows. */
+.maestro-icon-mask {
+	background: var( --maestro-icon ) no-repeat center / 20px 20px;
+}
+@supports ( ( -webkit-mask-image: none ) or ( mask-image: none ) ) {
+	.maestro-icon-mask {
+		background: currentColor;
+		-webkit-mask: var( --maestro-icon ) no-repeat center / 20px 20px;
+		mask: var( --maestro-icon ) no-repeat center / 20px 20px;
+	}
+}
+.maestro-icon-status {
+	grid-column: 1 / -1;
+	margin: 8px 0;
+	color: #50575e;
 }
 .maestro-icon-cell:hover { background: #e0e7ec; }
 .maestro-icon-cell:focus-visible {
@@ -999,11 +1018,12 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 	}
 }
 
-/* Settings holds only the menu width, which applies from 961px (above). Below
- * that the dialog opened a control that could change nothing on screen, and
- * on a phone it cost the cramped toolbar a slot, so the gear goes with the
- * edge handle. A width saved on a wider screen still applies there. The
- * tour's Settings step is dropped with it (tourSteps(), byViewport). */
+/* Settings holds the menu width, which applies from 961px (above), and
+ * configuration export/import, a desk task. Below 961px the gear would cost
+ * the cramped phone toolbar a slot it does not have (#252: two rows upright,
+ * one on its side), so it goes with the edge handle. A width saved on a wider
+ * screen still applies there. The tour's Settings step is dropped with it
+ * (tourSteps(), byViewport). */
 @media screen and ( max-width: 960px ) {
 	.maestro-toolbar .maestro-settings-btn {
 		display: none;
@@ -1422,9 +1442,18 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 }
 .maestro-dialog-close .dashicons { width: 20px; height: 20px; font-size: 20px; line-height: 1; }
 .maestro-settings-title {
-	padding-inline-end: 40px;
+	padding-right: 40px;
 	min-height: 32px;
 	box-sizing: border-box;
+}
+/* The title sets its own direction (setText(): an untranslated title stays
+ * English, LTR), while Close follows the page. So clear Close on the page's
+ * side, not the title's: logical padding put the room on the wrong side and
+ * Close covered the start of "Menu width" in Arabic. */
+.rtl .maestro-settings-title {
+	padding-right: 0;
+	padding-left: 40px;
+	text-align: right; /* with the page, not the English text */
 }
 .maestro-tour-content { padding-inline-end: 48px; }
 .maestro-tour .maestro-tour-skip { margin: 0; text-decoration: none; }
@@ -1485,6 +1514,15 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 		background: var( --maestro-menu-accent, #2271b1 );
 	}
 }
+
+/* Configuration transfer shares Settings without adding a toolbar icon. */
+.maestro-transfer { margin-block-start: 16px; border-top: 1px solid #c3c4c7; }
+.maestro-transfer-file-label { display: block; margin-block: 12px 4px; }
+.maestro-transfer-file { display: block; width: 100%; margin-block-end: 12px; }
+.maestro-transfer-result { margin-block: 12px; overflow-wrap: anywhere; }
+.maestro-transfer-result ul { list-style: disc; padding-inline-start: 20px; max-height: 160px; overflow: auto; }
+.maestro-transfer-confirm { display: block; margin-block: 12px; }
+.maestro-transfer [hidden] { display: none !important; }
 
 /* Dialog standard: shared geometry and one focus treatment, including controls
  * supplied by WordPress. Native checkboxes/radios keep their familiar shapes. */
