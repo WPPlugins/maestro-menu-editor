@@ -11,7 +11,7 @@
 /* This file's release. bin/prep-release.sh keeps it equal to MAESTRO_VERSION;
  * maestro-build-check.js compares them to catch a stale cached copy. */
 :root {
-	--maestro-build: "1.11.0";
+	--maestro-build: "1.11.3";
 }
 
 /* ---------- folded-mode override -----------------------------------------
@@ -431,23 +431,43 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 	justify-content: center;
 	box-sizing: border-box;
 }
-.maestro-icon-cell .dashicons,
-.maestro-icon-mask {
+.maestro-icon-cell .dashicons {
 	display: block;
 	width: 20px;
 	height: 20px;
 }
-/* A Bootstrap icon's SVG as a mask in the cell's text colour, so it matches
- * the Dashicons beside it; without mask support, its own baked grey shows. */
+/* A Bootstrap or WordPress icon's SVG as a mask in the cell's text colour, so
+ * it matches the Dashicons beside it; without mask support, its own baked grey
+ * shows. --maestro-icon-size is the size the menu paints it at
+ * (maskIconSize()), so the cell previews the menu; a 24px icon spills evenly
+ * into the cell's padding. */
 .maestro-icon-mask {
-	background: var( --maestro-icon ) no-repeat center / 20px 20px;
+	display: block;
+	flex: none;
+	width: var( --maestro-icon-size, 20px );
+	height: var( --maestro-icon-size, 20px );
+	background: var( --maestro-icon ) no-repeat center / var( --maestro-icon-size, 20px ) var( --maestro-icon-size, 20px );
 }
 @supports ( ( -webkit-mask-image: none ) or ( mask-image: none ) ) {
 	.maestro-icon-mask {
 		background: currentColor;
-		-webkit-mask: var( --maestro-icon ) no-repeat center / 20px 20px;
-		mask: var( --maestro-icon ) no-repeat center / 20px 20px;
+		-webkit-mask: var( --maestro-icon ) no-repeat center / var( --maestro-icon-size, 20px ) var( --maestro-icon-size, 20px );
+		mask: var( --maestro-icon ) no-repeat center / var( --maestro-icon-size, 20px ) var( --maestro-icon-size, 20px );
 	}
+}
+/* WordPress 7.2+: a Dashicon core draws as an inline SVG shows that SVG, at
+ * core's 24px, so the cell matches the menu (#287). */
+.maestro-icon-svg {
+	display: block;
+	flex: none;
+	width: 24px;
+	height: 24px;
+}
+.maestro-icon-svg svg {
+	display: block;
+	width: 24px;
+	height: 24px;
+	fill: currentColor;
 }
 .maestro-icon-status {
 	grid-column: 1 / -1;
@@ -1008,6 +1028,27 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 	.rtl.maestro-editing .maestro-width-handle {
 		right: auto;
 		left: -4px;
+	}
+	/*
+	 * Touch screens (iPad landscape is the case that reaches 961px): 8px is
+	 * too thin for a finger. Widen the hit area to 24px, the WCAG 2.2 minimum,
+	 * by reaching out over the page rather than over the menu rows, and clip
+	 * the painted bar to the same 8px strip a mouse user sees.
+	 */
+	@media ( pointer: coarse ) {
+		.maestro-editing .maestro-width-handle {
+			right: -20px;
+			width: 24px;
+			box-sizing: border-box;
+			padding-right: 16px;
+			background-clip: content-box;
+		}
+		.rtl.maestro-editing .maestro-width-handle {
+			right: auto;
+			left: -20px;
+			padding-right: 0;
+			padding-left: 16px;
+		}
 	}
 	.maestro-editing .maestro-width-handle:hover,
 	.maestro-editing .maestro-width-handle:focus-visible,
@@ -1626,4 +1667,30 @@ body.maestro-editing #adminmenu li.menu-top .wp-submenu {
 }
 @media screen and (max-width: 782px), screen and (max-width: 960px) and (max-height: 500px) {
 	.maestro-toolbar .maestro-tour-help { display: none; }
+}
+
+/*
+ * Touch screens at desktop widths (iPads from 783px up, touch laptops).
+ * The compact layout already does this below 782px; an iPad in landscape, or
+ * an iPad Air upright, gets the desktop toolbar and popovers, where controls
+ * were 36px tall and text fields 13-14px. iPadOS Safari zooms the whole page when
+ * a field under 16px takes focus, which pushes the toolbar and dialogs off
+ * screen just as the keyboard opens. Pointer type, not width, decides here.
+ */
+@media ( pointer: coarse ) {
+	/* Height to 44px; width stays 40px, since the gaps between buttons
+	 * already separate them and 44px wraps a 1024px-wide iPad's row. */
+	.maestro-editing .maestro-toolbar .button {
+		min-height: 44px;
+		box-sizing: border-box;
+	}
+	.maestro-toolbar .maestro-rename-input,
+	.maestro-toolbar select,
+	.maestro-preview-banner select,
+	.maestro-popover input[type='text'],
+	.maestro-popover input[type='search'],
+	.maestro-popover input[type='number'],
+	.maestro-popover select {
+		font-size: 16px; /* avoid iOS focus zoom */
+	}
 }

@@ -19,7 +19,7 @@
  */
 // This file's release. bin/prep-release.sh keeps it equal to MAESTRO_VERSION;
 // maestro-build-check.js compares them to catch a stale cached copy.
-window.maestroBuild = '1.11.0';
+window.maestroBuild = '1.11.3';
 
 ( function ( $ ) {
 	'use strict';
@@ -29,6 +29,19 @@ window.maestroBuild = '1.11.0';
 	}
 
 	var D = window.maestroData;
+
+	// WordPress 7.2+ draws many Dashicons as inline SVG (menu-header.php). The
+	// server sends that SVG per Dashicon class (Assets::admin_svg_icons()), so
+	// the preview and the picker can show what the menu will (#287).
+	function coreSvgFor( icon ) {
+		var map = D.adminSvgIcons;
+		var has = Object.prototype.hasOwnProperty;
+		if ( ! map || ! map.names || ! map.svgs || typeof icon !== 'string' || ! has.call( map.names, icon ) ) {
+			return '';
+		}
+		var name = map.names[ icon ];
+		return has.call( map.svgs, name ) ? map.svgs[ name ] : '';
+	}
 	var I = D.i18n;
 
 	// Flat working model: slug -> { title, icon, hiddenRoles, isSub, parent? }.
@@ -48,6 +61,12 @@ window.maestroBuild = '1.11.0';
 	var lastSaveOk = true;     // outcome of the last settled save (role preview waits on it)
 	var savedClearTimer = null; // reverts the transient "Saved" tile back to idle
 	var groupIdSeq = 0;    // monotonic counter for unique role-group heading ids
+	// Top-level slug -> the icon value the row was rendered with on page load
+	// (Replay's result, so a saved override, else core's own). Lets the icon
+	// preview hand back core's exact markup when the icon returns to it.
+	var renderedIcons = Object.create( null );
+	// div.wp-menu-image -> its markup as first rendered. See snapshotIcon().
+	var iconSnapshots = typeof WeakMap === 'function' ? new WeakMap() : null;
 	// Core/plugin separators the user removed. A removed row is not rendered,
 	// so it cannot be read back from the DOM; carry the stored list forward.
 	var removedSeparators = ( ( D.config && D.config.removed_separators ) || [] ).slice();
@@ -409,6 +428,7 @@ window.maestroBuild = '1.11.0';
 		trackMenuWidth();
 
 		D.menu.forEach( function ( node ) {
+			renderedIcons[ node.slug ] = node.icon || '';
 			model[ node.slug ] = {
 				title: node.title,
 				icon: node.icon,
@@ -1394,12 +1414,18 @@ window.maestroBuild = '1.11.0';
 					b.classList.add( 'is-current' );
 					b.setAttribute( 'aria-pressed', 'true' );
 				}
-				var glyph = el( 'span', set.type === 'class' ? 'dashicons ' + ic.class : 'maestro-icon-mask' );
+				var coreSvg = set.type === 'class' ? coreSvgFor( ic.class ) : '';
+				var glyph = el( 'span', set.type !== 'class' ? 'maestro-icon-mask' : ( coreSvg ? 'maestro-icon-svg' : 'dashicons ' + ic.class ) );
 				glyph.setAttribute( 'aria-hidden', 'true' );
 				if ( set.type === 'class' ) {
 					b.dataset.maestroIcon = ic.class;
+					if ( coreSvg ) {
+						// Core's own registry SVG, sanitised to svg/path/polygon.
+						glyph.innerHTML = coreSvg;
+					}
 				} else {
 					glyph.style.setProperty( '--maestro-icon', 'url("' + id + '")' );
+					glyph.style.setProperty( '--maestro-icon-size', window.maestroLogic.maskIconSize( id ) + 'px' );
 				}
 				b.appendChild( glyph );
 				b.addEventListener( 'click', function ( e ) { e.preventDefault(); choose( id, set.id ); } );
@@ -2303,6 +2329,11 @@ window.maestroBuild = '1.11.0';
 			dragging = e.pointerId;
 			h.setPointerCapture( e.pointerId );
 			document.body.classList.add( 'maestro-resizing' );
+			// Where on the handle the drag started, measured from the menu's
+			// edge. On touch screens the handle reaches 20px past the edge, so
+			// without this the menu would jump to the finger on the first move.
+			var startRect = wrap.getBoundingClientRect();
+			var grab = e.clientX - ( rtl ? startRect.left : startRect.right );
 
 			function move( ev ) {
 				if ( ev.pointerId !== dragging ) { return; }
@@ -2313,7 +2344,7 @@ window.maestroBuild = '1.11.0';
 					return;
 				}
 				var r = wrap.getBoundingClientRect();
-				var w = window.maestroLogic.menuWidthFromPointer( ev.clientX, r, rtl, widthBounds );
+				var w = window.maestroLogic.menuWidthFromPointer( ev.clientX - grab, r, rtl, widthBounds );
 				setMenuWidth( w === null ? widthBounds.default : w );
 			}
 			function end( ev ) {
@@ -2359,6 +2390,16 @@ window.maestroBuild = '1.11.0';
 		var img = li.querySelector( '.wp-menu-image' );
 		if ( ! img ) { return; }
 
+		// Back to the icon the row was rendered with (Reset, or re-picking it):
+		// hand back core's own markup. Only core can draw some icons, such as
+		// the inline SVG that WordPress 7.2 swaps in for many Dashicons, so a
+		// rebuild from the value alone would show the old font glyph instead.
+		var snap = snapshotIcon( li, img );
+		if ( snap && ( icon || 'none' ) === ( snap.icon || 'none' ) ) {
+			restoreIconSnapshot( li, img, snap );
+			return;
+		}
+
 		// #172: an SVG data-URI is painted as a mask in the glyph colour
 		// (maestro-admin-bar.css), the way Replay marks a stored one. Every
 		// other icon form clears the mark, including one Replay put there.
@@ -2366,13 +2407,17 @@ window.maestroBuild = '1.11.0';
 		li.classList.toggle( 'maestro-mask-icon', masked );
 		if ( masked ) {
 			li.style.setProperty( '--maestro-icon', 'url("' + icon.replace( /"/g, '%22' ) + '")' );
+			li.style.setProperty( '--maestro-icon-size', window.maestroLogic.maskIconSize( icon ) + 'px' );
 		} else {
 			li.style.removeProperty( '--maestro-icon' );
+			li.style.removeProperty( '--maestro-icon-size' );
 		}
 
 		// A URL icon (UpdraftPlus, miniOrange SAML, ...) is printed by core as an
-		// <img> inside the menu image, which would sit on top of any new icon.
-		Array.prototype.forEach.call( img.querySelectorAll( 'img' ), function ( el ) {
+		// <img> inside the menu image, and WordPress 7.2+ prints an inline <svg>
+		// for Dashicons it has replaced and for registry icon names. Either would
+		// sit on top of, or beside, any new icon, so drop both.
+		Array.prototype.forEach.call( img.querySelectorAll( 'img, svg' ), function ( el ) {
 			el.parentNode.removeChild( el );
 		} );
 
@@ -2389,11 +2434,12 @@ window.maestroBuild = '1.11.0';
 			} );
 		}
 
-		// Drop every dashicons-* token (including dashicons-before) and the svg
-		// marker, so each branch starts from a clean slate. Splitting on
-		// whitespace avoids a regex that also matched dashicons-before.
+		// Drop every dashicons-* token (including dashicons-before), the svg
+		// marker and 7.2's svg-icon marker (its flex layout is only for the
+		// inline <svg> removed above), so each branch starts from a clean slate.
+		// Splitting on whitespace avoids a regex that also matched dashicons-before.
 		var keep = img.className.split( /\s+/ ).filter( function ( c ) {
-			return c && c.indexOf( 'dashicons-' ) !== 0 && c !== 'svg';
+			return c && c.indexOf( 'dashicons-' ) !== 0 && c !== 'svg' && c !== 'svg-icon';
 		} );
 
 		function clearBg() {
@@ -2423,7 +2469,15 @@ window.maestroBuild = '1.11.0';
 			} );
 		}
 
-		if ( /^dashicons-/.test( icon ) ) {
+		if ( /^dashicons-/.test( icon ) && coreSvgFor( icon ) ) {
+			// WordPress 7.2+ draws this Dashicon as its registry SVG: mirror
+			// menu-header.php's markup, so Reset after a saved override and a
+			// fresh pick both preview what a reload shows (#287).
+			keep.push( 'dashicons-before', 'svg-icon' );
+			img.className = keep.join( ' ' );
+			img.innerHTML = coreSvgFor( icon );
+			clearBg();
+		} else if ( /^dashicons-/.test( icon ) ) {
 			// Dashicon glyph: font class, no background image.
 			keep.push( 'dashicons-before', icon );
 			img.className = keep.join( ' ' );
@@ -2445,6 +2499,60 @@ window.maestroBuild = '1.11.0';
 			img.className = keep.join( ' ' );
 			clearBg();
 		}
+	}
+
+	// Record a row's icon markup the first time the preview touches it, before
+	// anything has changed it. Returns null when there is nothing to restore to
+	// (no WeakMap, or a row the model did not seed).
+	function snapshotIcon( li, img ) {
+		if ( ! iconSnapshots ) { return null; }
+		var snap = iconSnapshots.get( img );
+		if ( snap ) { return snap; }
+		var slug = li.getAttribute( 'data-maestro-slug' );
+		if ( ! slug || ! ( slug in renderedIcons ) ) { return null; }
+		var anchor = li.querySelector( 'a' );
+		snap = {
+			icon:      renderedIcons[ slug ],
+			html:      img.innerHTML,
+			className: img.className,
+			style:     img.getAttribute( 'style' ),
+			// Core prints menu-icon-* on both the <li> and its <a>; the preview
+			// strips it for image icons. The mask mark is Replay's (#172).
+			liIconClasses: ( li.className.match( /\bmenu-icon-[\w-]+/g ) || [] ),
+			aIconClasses:  anchor ? ( anchor.className.match( /\bmenu-icon-[\w-]+/g ) || [] ) : [],
+			masked:    li.classList.contains( 'maestro-mask-icon' )
+		};
+		iconSnapshots.set( img, snap );
+		return snap;
+	}
+
+	function restoreIconSnapshot( li, img, snap ) {
+		img.innerHTML = snap.html;
+		img.className = snap.className;
+		if ( null === snap.style ) {
+			img.removeAttribute( 'style' );
+		} else {
+			img.setAttribute( 'style', snap.style );
+		}
+		// svg-painter.js caches the colour it painted; let it re-read the
+		// restored background.
+		if ( window.jQuery ) {
+			Object.keys( window.jQuery.data( img ) ).forEach( function ( key ) {
+				if ( /^wp-?ui-?svg/i.test( key ) ) {
+					window.jQuery.removeData( img, key );
+				}
+			} );
+		}
+		snap.liIconClasses.forEach( function ( c ) { li.classList.add( c ); } );
+		var anchor = li.querySelector( 'a' );
+		if ( anchor ) {
+			snap.aIconClasses.forEach( function ( c ) { anchor.classList.add( c ); } );
+		}
+		// Replay's per-icon class carries --maestro-icon for a stored SVG, so
+		// only the mark and the preview's inline override need resetting.
+		li.classList.toggle( 'maestro-mask-icon', snap.masked );
+		li.style.removeProperty( '--maestro-icon' );
+		li.style.removeProperty( '--maestro-icon-size' );
 	}
 
 	/* ---------- visibility picker ----------------------------------------- */
